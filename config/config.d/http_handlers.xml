@@ -1,0 +1,45 @@
+<!-- An OpenAI-compatible API: POST /v1/chat/completions and GET /v1/models. Each route is one SELECT. -->
+<clickhouse>
+  <http_handlers>
+    <rule>
+      <url>/v1/chat/completions</url>
+      <methods>POST</methods>
+      <handler>
+        <type>predefined_query_handler</type>
+        <query>WITH
+    JSONExtractString({_request_body:String}, 'model') AS req_model,
+    JSONExtractUInt({_request_body:String}, 'max_tokens') AS req_max_1,
+    JSONExtractUInt({_request_body:String}, 'max_completion_tokens') AS req_max_2,
+    least(if(req_max_1 &gt; 0, req_max_1, if(req_max_2 &gt; 0, req_max_2, 256)), 256) AS req_max,
+    if(throwIf(JSONExtractBool({_request_body:String}, 'stream'), 'stream is not supported: the answer is one SELECT') = 0,
+       JSONExtractRaw({_request_body:String}, 'messages'), '') AS req_messages,
+    llm_apply_template(req_model, req_messages) AS req_prompt
+SELECT concat(
+    '{"id":"chatcmpl-', replaceAll(toString(generateUUIDv4()), '-', ''),
+    '","object":"chat.completion","created":', toString(toUnixTimestamp(now())),
+    ',"model":', toJSONString(req_model),
+    ',"choices":[{"index":0,"message":{"role":"assistant","content":', toJSONString(llm_detokenize(req_model, toks)),
+    '},"finish_reason":"', if(length(toks) &lt; req_max, 'stop', 'length'),
+    '"}],"usage":{"prompt_tokens":', toString(n_prompt),
+    ',"completion_tokens":', toString(length(toks)),
+    ',"total_tokens":', toString(n_prompt + length(toks)), '}}')
+FROM
+(
+    SELECT llm_generate(req_model, req_prompt, req_max) AS toks, length(llm_tokenize(req_model, req_prompt)) AS n_prompt
+)
+FORMAT RawBLOB</query>
+        <content_type>application/json; charset=utf-8</content_type>
+      </handler>
+    </rule>
+    <rule>
+      <url>/v1/models</url>
+      <methods>GET</methods>
+      <handler>
+        <type>predefined_query_handler</type>
+        <query>SELECT concat('{"object":"list","data":[{"id":', toJSONString('granite'), ',"object":"model","created":0,"owned_by":"clickhouse"}]}') FORMAT RawBLOB</query>
+        <content_type>application/json; charset=utf-8</content_type>
+      </handler>
+    </rule>
+    <defaults/>
+  </http_handlers>
+</clickhouse>

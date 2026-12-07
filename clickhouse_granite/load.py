@@ -1,0 +1,294 @@
+"""Fill the tables of sql/schema.sql from a GGUF file, through clickhouse-local.
+
+The tables must exist: create them first by running sql/schema.sql on the same data directory."""
+
+from __future__ import annotations
+
+import os
+import random
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from .sql import _quote
+
+
+def clickhouse_binary() -> str:
+    exe = shutil.which("clickhouse")
+    if exe is None:
+        raise FileNotFoundError("clickhouse binary not found on PATH")
+    return exe
+
+
+def run_clickhouse(
+    db_path: str | Path,
+    sql: str,
+    params: dict[str, str] | None = None,
+    lock_wait: float = 600.0,
+) -> str:
+    """Run SQL with clickhouse-local against a data directory.
+
+    Only one clickhouse-local process can open a data directory at a time; while another
+    holds it (Code 76), wait and retry for up to ``lock_wait`` seconds.
+    """
+    cmd = [clickhouse_binary(), "local", "--path", str(db_path), "--multiquery"]
+    sql_file = None
+    if len(sql) > 100_000:  # too long for a command-line argument
+        import tempfile
+
+        sql_file = tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False)
+        sql_file.write(sql)
+        sql_file.close()
+        cmd += ["--queries-file", sql_file.name]
+    else:
+        cmd += ["--query", sql]
+    for k, v in (params or {}).items():
+        cmd.append(f"--param_{k}={v}")
+    deadline = time.monotonic() + lock_wait
+    try:
+        while True:
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0:
+                return res.stdout
+            if "Cannot lock file" in res.stderr and time.monotonic() < deadline:
+                time.sleep(0.2 + random.random() * 0.3)
+                continue
+            raise RuntimeError(f"clickhouse local failed:\n{res.stderr}")
+    finally:
+        if sql_file is not None:
+            os.unlink(sql_file.name)
+
+
+def _vec_array(mat):
+    """One list<float32> per row, for Parquet. int64 offsets so big embedding tables don't overflow."""
+    import numpy as np
+    import pyarrow as pa
+
+    mat = np.ascontiguousarray(mat, dtype=np.float32)
+    n_rows, dim = mat.shape
+    offsets = pa.array(np.arange(0, (n_rows + 1) * dim, dim, dtype=np.int64))
+    return pa.LargeListArray.from_arrays(offsets, pa.array(mat.reshape(-1)))
+
+
+
+def load_vectors(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
+    """Load every 1-D tensor (norm weights, biases) of a GGUF into ``vectors``."""
+    import tempfile
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from .reader import GGUFModel
+
+    g = GGUFModel(gguf_path)
+    infos =[i for i in g.tensor_infos() if len(i.shape) == 1]
+    db = Path(db_path)
+    db.mkdir(parents=True, exist_ok=True)
+    m = _quote(model)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "vectors.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "model": [model] * len(infos),
+                    "kind": [i.kind for i in infos],
+                    "layer": pa.array([i.layer for i in infos], pa.int32()),
+                    # lengths differ (e.g. k/v biases), so a plain list column
+                    "vec": pa.array(
+                        [np.asarray(g.dequantized(i.name), np.float32) for i in infos], pa.large_list(pa.float32())
+                    ),
+                }
+            ),
+            path,
+        )
+        run_clickhouse(
+            db,
+            f"ALTER TABLE vectors DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
+            + f"\nINSERT INTO vectors SELECT * FROM file({_quote(str(path))}, Parquet);",
+        )
+    log(f"  vectors: {len(infos)} ({', '.join(sorted({i.kind for i in infos}))})")
+
+
+ATTENTION_KINDS = ("attn_q", "attn_k", "attn_v", "attn_output")
+
+
+def load_attention(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
+    """Load the attention projections (attn_q/k/v/output) into ``weights``, one row per output dim."""
+    import tempfile
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from .reader import GGUFModel
+
+    g = GGUFModel(gguf_path)
+    db = Path(db_path)
+    db.mkdir(parents=True, exist_ok=True)
+    m = _quote(model)
+    kinds = ", ".join(_quote(k) for k in ATTENTION_KINDS)
+    run_clickhouse(
+        db,
+        f"ALTER TABLE weights DELETE WHERE model = {m} AND tensor IN ({kinds}) SETTINGS mutations_sync = 1;",
+    )
+    infos = [i for i in g.tensor_infos() if i.kind in ATTENTION_KINDS]
+    with tempfile.TemporaryDirectory() as tmp:
+        for layer in sorted({i.layer for i in infos}):
+            cols = {"model": [], "tensor": [], "layer": [], "row_id": [], "vec": []}
+            mats = []
+            for i in (i for i in infos if i.layer == layer):
+                W = g.dequantized(i.name)  # (out, in): row r is output dim r
+                mats.append(W)
+                cols["tensor"] += [i.kind] * len(W)
+                cols["row_id"].append(np.arange(len(W), dtype=np.uint32))
+            n = sum(len(W) for W in mats)
+            path = Path(tmp) / "attn.parquet"
+            pq.write_table(
+                pa.table(
+                    {
+                        "model": [model] * n,
+                        "tensor": cols["tensor"],
+                        "layer": pa.array(np.full(n, layer, np.int32)),
+                        "expert": pa.array(np.zeros(n, np.uint16)),
+                        "row_id": pa.array(np.concatenate(cols["row_id"])),
+                        "vec": _vec_array(np.concatenate(mats)),
+                    }
+                ),
+                path,
+            )
+            run_clickhouse(db, f"INSERT INTO weights SELECT * FROM file({_quote(str(path))}, Parquet);")
+    log(f"  attention: {len(infos)} projections in {len({i.layer for i in infos})} layers")
+
+
+def load_embeddings(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
+    """Load the input embedding into ``vocab`` and the output projection into ``unembed``
+    (a copy of the embedding when the model ties them)."""
+    import tempfile
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from .reader import GGUFModel
+
+    g = GGUFModel(gguf_path)
+    db = Path(db_path)
+    db.mkdir(parents=True, exist_ok=True)
+    m = _quote(model)
+    E = g.dequantized("token_embd.weight")
+    n = len(E)
+    texts = list(g.tokens()) or [str(i) for i in range(n)]
+    types = list(g.token_types()) or [1] * n
+    with tempfile.TemporaryDirectory() as tmp:
+        vpath = Path(tmp) / "vocab.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "model": [model] * n,
+                    "token_id": pa.array(np.arange(n, dtype=np.uint32)),
+                    "text": texts[:n],
+                    "token_type": pa.array(np.asarray(types[:n], np.uint8)),
+                    "vec": _vec_array(E),
+                }
+            ),
+            vpath,
+        )
+        sql = (
+            f"ALTER TABLE vocab DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
+            + f"\nALTER TABLE unembed DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
+            + f"\nINSERT INTO vocab SELECT * FROM file({_quote(str(vpath))}, Parquet);"
+        )
+        if g.has_tensor("output.weight"):
+            upath = Path(tmp) / "unembed.parquet"
+            U = g.dequantized("output.weight")
+            pq.write_table(
+                pa.table(
+                    {
+                        "model": [model] * len(U),
+                        "token_id": pa.array(np.arange(len(U), dtype=np.uint32)),
+                        "vec": _vec_array(U),
+                    }
+                ),
+                upath,
+            )
+            sql += f"\nINSERT INTO unembed SELECT * FROM file({_quote(str(upath))}, Parquet);"
+        else:
+            sql += f"\nINSERT INTO unembed SELECT model, token_id, vec FROM vocab WHERE model = {m};"
+        run_clickhouse(db, sql)
+    log(f"  embeddings: {n} tokens, output {'output.weight' if g.has_tensor('output.weight') else 'tied'}")
+
+
+def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
+    """Load everything inference needs straight from the GGUF, one layer at a time.
+
+    Writes ``ffn_neurons`` (gate, up, value per neuron; experts included), ``router``, then ``vectors``, the attention ``weights``, ``vocab`` and ``unembed``.
+    """
+    import tempfile
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from .reader import GGUFModel
+
+    g = GGUFModel(gguf_path)
+    db = Path(db_path)
+    db.mkdir(parents=True, exist_ok=True)
+    m = _quote(model)
+    run_clickhouse(
+        db,
+        f"ALTER TABLE ffn_neurons DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
+        + f"\nALTER TABLE router DELETE WHERE model = {m} SETTINGS mutations_sync = 1;",
+    )
+
+    layers = sorted({i.layer for i in g.tensor_infos() if i.layer >= 0})
+    with tempfile.TemporaryDirectory() as tmp:
+        for layer in layers:
+            p = f"blk.{layer}."
+            G, U, D = (g.dequantized(p + f"ffn_{n}_exps.weight") for n in ("gate", "up", "down"))
+            n_exp, n_ff, _ = G.shape
+            path = Path(tmp) / "neurons.parquet"
+            pq.write_table(
+                pa.table(
+                    {
+                        "model": [model] * (n_exp * n_ff),
+                        "layer": pa.array(np.full(n_exp * n_ff, layer, np.int32)),
+                        "expert": pa.array(np.repeat(np.arange(n_exp, dtype=np.uint16), n_ff)),
+                        "neuron_id": pa.array(np.tile(np.arange(n_ff, dtype=np.uint32), n_exp)),
+                        "gate": _vec_array(G.reshape(n_exp * n_ff, -1)),
+                        "up": _vec_array(U.reshape(n_exp * n_ff, -1)),
+                        # down is (expert, n_embd, n_ff): neuron i's output vector is column i
+                        "value": _vec_array(D.transpose(0, 2, 1).reshape(n_exp * n_ff, -1)),
+                    }
+                ),
+                path,
+            )
+            sql = f"INSERT INTO ffn_neurons SELECT * FROM file({_quote(str(path))}, Parquet);"
+            R = g.dequantized(p + "ffn_gate_inp.weight")
+            rpath = Path(tmp) / "router.parquet"
+            pq.write_table(
+                pa.table(
+                    {
+                        "model": [model] * R.shape[0],
+                        "layer": pa.array(np.full(R.shape[0], layer, np.int32)),
+                        "expert": pa.array(np.arange(R.shape[0], dtype=np.uint16)),
+                        "key": _vec_array(R),
+                    }
+                ),
+                rpath,
+            )
+            sql += f"\nINSERT INTO router SELECT * FROM file({_quote(str(rpath))}, Parquet);"
+            run_clickhouse(db, sql)
+            log(f"  layer {layer}: {n_exp} expert(s) x {n_ff} neurons")
+    log(
+        run_clickhouse(
+            db,
+            f"SELECT 'ffn_neurons', count() FROM ffn_neurons WHERE model = {m} "
+            f"UNION ALL SELECT 'router', count() FROM router WHERE model = {m} FORMAT TSV",
+        ).strip()
+    )
+    load_vectors(gguf_path, db_path, model, log=log)
+    load_attention(gguf_path, db_path, model, log=log)
+    load_embeddings(gguf_path, db_path, model, log=log)
