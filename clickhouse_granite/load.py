@@ -407,9 +407,31 @@ def compact(db_path: str | Path, model: str, log=print) -> None:
     """Merge the model's partition of every table into one part, so that no merge starts later, in
     the middle of a query (clickhouse-local would stop it half-way and leave its files behind).
     Replaced parts are removed only while a session is open (old_parts_lifetime of the tables), so
-    short sessions wait until none is left, for at most a minute."""
+    short sessions wait until none is left, for at most a minute.
+
+    Right after a big load, background merges already hold the parts, and OPTIMIZE FINAL waits for
+    them only lock_acquire_timeout seconds (120 by default) before it gives up, silently unless
+    optimize_throw_if_noop. So it waits as long as they take, and each table is checked to be one part."""
     m = _quote(model)
-    run_clickhouse(db_path, "".join(f"OPTIMIZE TABLE {t} PARTITION {m} FINAL;\n" for t in TABLES))
+    for t in TABLES:
+        parts = (
+            f"SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = {_quote(t)} "
+            f"AND partition = {m} AND active = 1 FORMAT TSV"
+        )
+        for _ in range(10):
+            if int(run_clickhouse(db_path, parts).strip()) <= 1:
+                break
+            try:
+                run_clickhouse(
+                    db_path,
+                    f"OPTIMIZE TABLE {t} PARTITION {m} FINAL SETTINGS optimize_throw_if_noop = 1, lock_acquire_timeout = 86400",
+                )
+            except RuntimeError as e:
+                if "OPTIMIZE" not in str(e) and "merge" not in str(e).lower():
+                    raise
+                time.sleep(2)  # the parts were busy; try again in a new session
+        else:
+            raise RuntimeError(f"{t}: the partition of {model} is still more than one part")
     old = "SELECT count() FROM system.parts WHERE database = currentDatabase() AND active = 0 FORMAT TSV"
     for _ in range(30):
         if int(run_clickhouse(db_path, f"SELECT sleep(2) FORMAT Null;\n{old}").strip()) == 0:
