@@ -31,72 +31,68 @@ reference, so each branch is one chain in which every CTE is read exactly once (
 
 from __future__ import annotations
 
-from pathlib import Path
-
-from .reader import Config, GGUFModel
-
 
 def _quote(s: str) -> str:
     return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def _f(v: float) -> str:
-    """A float literal ClickHouse reads exactly (repr round-trips)."""
-    return f"toFloat64({float(v)!r})"
+# The model's hyperparameters, read from its row of ``models`` once per query and bound by name
+# (WITH (SELECT ...) AS g_...): constants, also inside the recursion.
+HYPER = {
+    "g_n_layer": "n_layer",
+    "g_n_head": "n_head",
+    "g_n_head_kv": "n_head_kv",
+    "g_head_dim": "head_dim",
+    "g_rope_base": "rope_base",
+    "g_rope_neox": "rope_neox",
+    "g_rms_eps": "rms_eps",
+    "g_attn_scale": "attn_scale",
+    "g_embedding_scale": "embedding_scale",
+    "g_residual_scale": "residual_scale",
+    "g_logit_scale": "logit_scale",
+    "g_n_expert_used": "n_expert_used",
+    "g_stop": "stop",
+}
+
+# The recursion depth setting must be a literal: enough steps for this many layers.
+MAX_LAYERS = 128
 
 
-def rms_norm(x: str, w: str, eps: float) -> str:
-    inv = f"(1 / sqrt(arraySum(arrayMap(e -> e * e, {x})) / length({x}) + {_f(eps)}))"
+def rms_norm(x: str, w: str) -> str:
+    inv = f"(1 / sqrt(arraySum(arrayMap(e -> e * e, {x})) / length({x}) + g_rms_eps))"
     return f"arrayMap((v, g) -> toFloat32(v * {inv} * g), {x}, {w})"
 
 
-def residual_add(x: str, f: str, s: float = 1.0) -> str:
-    return f"arrayMap((a, b) -> toFloat32(a + {_f(s)} * b), {x}, {f})"
+def residual_add(x: str, f: str) -> str:
+    return f"arrayMap((a, b) -> toFloat32(a + g_residual_scale * b), {x}, {f})"
 
 
-def rope(x: str, pos: str, head_dim: int, base: float, neox: bool = False) -> str:
+def rope(x: str, pos: str) -> str:
     """Rotary position embedding of every head in ``x`` (all heads concatenated) at position ``pos``.
 
     Element i belongs to head i / head_dim; j = i % head_dim is its index inside the head.
     Pair m turns by pos * base^(-2m / head_dim). The pairs are adjacent elements (2m, 2m+1), as
-    llama.cpp does for Granite, or with ``neox`` the two halves of the head (m, m + head_dim/2),
+    llama.cpp does for Granite, or with rope_neox the two halves of the head (m, m + head_dim/2),
     as for Qwen3.
     """
-    hd = int(head_dim)
-    j = f"(i % {hd})"
-    if neox:
-        half = hd // 2
-        m = f"({j} % {half})"
-        # first half: x cos - x[+half] sin; second half: x cos + x[-half] sin
-        partner = f"if({j} < {half}, -{x}[i + {half + 1}], {x}[i - {half - 1}])"
-    else:
-        m = f"intDiv({j}, 2)"
-        # even: x cos - x[+1] sin; odd: x cos + x[-1] sin
-        partner = f"if({j} % 2 = 0, -{x}[i + 2], {x}[i])"
-    angle = f"(toFloat64({pos}) * pow({_f(base)}, -2 * {m} / {hd}))"
+    j, half = "(i % g_head_dim)", "intDiv(g_head_dim, 2)"
+    m = f"if(g_rope_neox = 1, {j} % {half}, intDiv({j}, 2))"
+    # neox, first half: x cos - x[+half] sin; second half: x cos + x[-half] sin
+    # pairs, even: x cos - x[+1] sin; odd: x cos + x[-1] sin
+    partner = (
+        f"if(g_rope_neox = 1, if({j} < {half}, -{x}[i + {half} + 1], {x}[i - {half} + 1]), "
+        f"if({j} % 2 = 0, -{x}[i + 2], {x}[i]))"
+    )
+    angle = f"(toFloat64({pos}) * pow(g_rope_base, -2 * {m} / g_head_dim))"
     return f"arrayMap(i -> toFloat32({x}[i + 1] * cos({angle}) + {partner} * sin({angle})), range(length({x})))"
 
 
-def head_rms_norm(x: str, w: str, head_dim: int, eps: float) -> str:
+def head_rms_norm(x: str, w: str) -> str:
     """RMSNorm of each head of ``x`` (heads concatenated) with the same weight ``w`` (head_dim)."""
-    hd = int(head_dim)
     return (
-        f"arrayFlatten(arrayMap(hh -> arrayMap(sl -> {rms_norm('sl', w, eps)}, "
-        f"[arraySlice({x}, hh * {hd} + 1, {hd})])[1], range(intDiv(length({x}), {hd}))))"
+        f"arrayFlatten(arrayMap(hh -> arrayMap(sl -> {rms_norm('sl', w)}, "
+        f"[arraySlice({x}, hh * g_head_dim + 1, g_head_dim)])[1], range(intDiv(length({x}), g_head_dim))))"
     )
-
-
-def layer_filter(layer: int | str) -> str:
-    """WHERE condition on a ``layer`` column: ``layer = 3`` for an int; for an SQL expression,
-    ``layer IN <expr>`` (a subquery). Inside a recursive CTE a scalar subquery on the recursive
-    table reads as NULL, but an IN subquery works and still drives the primary key."""
-    return f"layer = {int(layer)}" if not isinstance(layer, str) else f"layer IN {layer}"
-
-
-def vector_rel(model: str, kind: str, layer: int | str) -> str:
-    """Subquery (vec) for one row of ``vectors``, to CROSS JOIN (no scalar subquery, so it also
-    works inside a recursive CTE; a missing layer gives no rows)."""
-    return f"(SELECT vec FROM vectors WHERE model = {_quote(model)} AND kind = {_quote(kind)} AND {layer_filter(layer)})"
 
 
 def with_sql(ctes: list[tuple[str, str]]) -> str:
@@ -109,17 +105,30 @@ OUT = "o_kind, o_layer, o_t, o_pos, o_token, o_x, o_v, o_lim"
 
 
 class RecursiveSQL:
-    def __init__(self, model: str, cfg, stop: tuple[int, ...] = ()):
-        """``stop``: token ids (e.g. end of text) after which no further token is generated."""
-        self.model, self.cfg, self.stop = model, cfg, tuple(int(s) for s in stop)
+    def __init__(self, model: str, stop: list[int] | None = None):
+        """``model``: the model's name as an SQL expression (a literal, or a function parameter).
+        ``stop``: token ids after which no further token is generated; by default the model's own."""
+        self.m = model
+        self.stop = "g_stop" if stop is None else "CAST([" + ", ".join(str(int(s)) for s in stop) + "] AS Array(UInt32))"
         # the current layer, for the weight tables' primary key (an IN subquery: a scalar
         # subquery on r reads as NULL inside the recursion)
-        self.L = f"(SELECT layer FROM r WHERE kind = 'x' AND layer < {cfg.n_layer})"
+        self.L = "(SELECT layer FROM r WHERE kind = 'x' AND layer < g_n_layer)"
+
+    def hyper(self) -> str:
+        # assumeNotNull: a scalar subquery is Nullable, and Nullable would spread through every array
+        return ",\n".join(
+            f"assumeNotNull((SELECT any({col}) FROM models WHERE model = {self.m})) AS {name}" for name, col in HYPER.items()
+        )
+
+    def vector_rel(self, kind: str, layer: str) -> str:
+        """Subquery (layer, vec) for rows of ``vectors`` (no scalar subquery, so it also works inside
+        a recursive CTE)."""
+        return f"(SELECT layer, vec FROM vectors WHERE model = {self.m} AND kind = {_quote(kind)} AND layer IN {layer})"
 
     @staticmethod
     def prompt_sql(prompt: list[int] | str) -> str:
         """The prompt as an SQL expression of type Array(UInt32): a literal for a list of ids,
-        or any expression (e.g. a UDF that tokenizes text)."""
+        or any expression (e.g. a function that tokenizes text)."""
         if isinstance(prompt, str):
             return prompt
         return "CAST([" + ", ".join(str(int(t)) for t in prompt) + "] AS Array(UInt32))"
@@ -134,7 +143,7 @@ class RecursiveSQL:
         """The prompt's embeddings as 'x' rows of layer 0. Every state row carries ``lim``, the
         position at which generation stops (prompt length + n_new), so the step needs no literal."""
         return f"""SELECT 'x' AS kind, toInt32(0) AS layer, toUInt32(i.ix) AS t, toUInt32(i.ix) AS pos,
-       toUInt32(i.tok) AS token, arrayMap(e -> toFloat32(e * {_f(self.cfg.embedding_scale)}), v.vec) AS x,
+       toUInt32(i.tok) AS token, arrayMap(e -> toFloat32(e * g_embedding_scale), v.vec) AS x,
        {EMPTY} AS v, toUInt32(i.n + {self.n_sql(n_new)}) AS lim
 FROM
 (
@@ -142,7 +151,7 @@ FROM
     FROM (SELECT {self.prompt_sql(prompt)} AS toks)
     ARRAY JOIN arrayEnumerate(toks) AS k
 ) AS i
-INNER JOIN (SELECT token_id, vec FROM vocab WHERE model = {_quote(self.model)}) AS v ON v.token_id = i.tok"""
+INNER JOIN (SELECT token_id, vec FROM vocab WHERE model = {self.m}) AS v ON v.token_id = i.tok"""
 
     def _carry(self) -> str:
         """The KV cache, unchanged, as long as there is an 'x' row to work on."""
@@ -160,9 +169,8 @@ WHERE c.kind = 'kv'"""
         return f"arrayMap(v -> toFloat32(v), arrayMap(p -> p.2, arraySort({agg})))"
 
     def _weights(self, kinds: list[str]) -> str:
-        m = _quote(self.model)
         return (
-            f"(SELECT tensor, row_id, vec FROM weights WHERE model = {m} AND tensor IN ({', '.join(map(_quote, kinds))}) "
+            f"(SELECT tensor, row_id, vec FROM weights WHERE model = {self.m} AND tensor IN ({', '.join(map(_quote, kinds))}) "
             f"AND layer IN {self.L} AND expert = 0) AS w"
         )
 
@@ -170,23 +178,21 @@ WHERE c.kind = 'kv'"""
         """Attention of one new token over the keys/values ``Ks``/``Vs`` of every position up to
         its own (Array(Array(Float32)), all KV heads side by side), with its query ``q``:
         per head, softmax(q·k * scale) weighted sum of v; the heads concatenated."""
-        c = self.cfg
-        hd, rep, nh = int(c.head_dim), int(c.n_head) // int(c.n_head_kv), int(c.n_head)
-        scale = c.attn_scale
         # A lambda copies every column it captures once per element it maps over. So the big arrays
         # (Ks, Vs) are only ever mapped over, never captured by a lambda that maps over something
         # else: capturing Vs in a lambda over the 64 output dimensions took 6 GiB for a 50-token
         # prompt. Small values are bound once with arrayMap(name -> ..., [value])[1].
-        kv0 = f"intDiv(hh, {rep}) * {hd}"  # offset of the head's KV head
+        hd = "g_head_dim"
+        kv0 = f"intDiv(hh, intDiv(g_n_head, g_n_head_kv)) * {hd}"  # offset of the head's KV head
         scores = (
-            f"arrayMap(qh -> arrayMap(kk -> dotProduct(qh, arraySlice(kk, {kv0} + 1, {hd})) * {_f(scale)}, Ks), "
+            f"arrayMap(qh -> arrayMap(kk -> dotProduct(qh, arraySlice(kk, {kv0} + 1, {hd})) * g_attn_scale, Ks), "
             f"[arraySlice(q, hh * {hd} + 1, {hd})])[1]"
         )
         weighted = f"arrayMap((wj, vj) -> arrayMap(z -> z * wj, arraySlice(vj, {kv0} + 1, {hd})), e, Vs)"
         out = f"arrayMap(se -> arrayMap(z -> toFloat32(z / se), arrayReduce('sumForEach', {weighted})), [arraySum(e)])[1]"
         return (
             f"arrayFlatten(arrayMap(hh -> arrayMap(sc -> arrayMap(e -> {out}, "
-            f"[arrayMap(mx -> arrayMap(s0 -> exp(s0 - mx), sc), [arrayMax(sc)])[1]])[1], [{scores}])[1], range({nh})))"
+            f"[arrayMap(mx -> arrayMap(s0 -> exp(s0 - mx), sc), [arrayMax(sc)])[1]])[1], [{scores}])[1], range(g_n_head)))"
         )
 
     def _layer_branch(self) -> str:
@@ -196,42 +202,37 @@ WHERE c.kind = 'kv'"""
         iteration, so a CTE read twice doubles its whole subtree's planning on every step. The
         chain carries the columns that later steps need (x, k, v, pos, layer, lim) instead of
         joining back, and the K/V of the new tokens leave with the residual stream at the end."""
-        c, m, n = self.cfg, _quote(self.model), self.cfg.n_layer
-        rs = c.residual_scale
+        m, L = self.m, self.L
         carry = "s.t AS t, s.pos AS pos, s.layer AS layer, s.lim AS lim"
         agg = "s.t AS t, any(s.pos) AS pos, any(s.layer) AS layer, any(s.lim) AS lim"
         q = self._proj("s", "h", "w.tensor = 'attn_q'")
         k = self._proj("s", "h", "w.tensor = 'attn_k'")
         v = self._proj("s", "h", "w.tensor = 'attn_v'")
         o = self._proj("s", "att")
-        if c.qk_norm:
-            # the q/k RMSNorm of each head comes before RoPE; it is bound once per row with
-            # arrayMap(name -> ..., [value])[1], since RoPE reads each element twice
-            nq = head_rms_norm("s.q", "qn.vec", c.head_dim, c.rms_eps)
-            nk = head_rms_norm("s.k", "kn.vec", c.head_dim, c.rms_eps)
-            rq = f"arrayMap(qq -> {rope('qq', 's.pos', c.head_dim, c.rope_base, c.rope_neox)}, [{nq}])[1]"
-            rk = f"arrayMap(kk -> {rope('kk', 's.pos', c.head_dim, c.rope_base, c.rope_neox)}, [{nk}])[1]"
-            norms = (
-                f" CROSS JOIN {vector_rel(self.model, 'attn_q_norm', self.L)} AS qn"
-                f" CROSS JOIN {vector_rel(self.model, 'attn_k_norm', self.L)} AS kn"
-            )
-        else:
-            rq = rope("s.q", "s.pos", c.head_dim, c.rope_base, c.rope_neox)
-            rk = rope("s.k", "s.pos", c.head_dim, c.rope_base, c.rope_neox)
-            norms = ""
+        # A model with attn_q_norm/attn_k_norm (Qwen3) normalises each head of q and k before RoPE;
+        # without them (LEFT JOIN: an empty vec) q and k go to RoPE as they are. The input of RoPE
+        # is bound once per row with arrayMap(name -> ..., [value])[1], since RoPE reads each
+        # element twice.
+        rq = f"arrayMap(qq -> {rope('qq', 's.pos')}, [if(length(qn.vec) > 0, {head_rms_norm('s.q', 'qn.vec')}, s.q)])[1]"
+        rk = f"arrayMap(kk -> {rope('kk', 's.pos')}, [if(length(kn.vec) > 0, {head_rms_norm('s.k', 'kn.vec')}, s.k)])[1]"
         ctes = [
             (
                 "h1",
-                f"SELECT {carry}, s.x AS x, {rms_norm('s.x', 'nw.vec', c.rms_eps)} AS h "
-                f"FROM r AS s CROSS JOIN {vector_rel(self.model, 'attn_norm', self.L)} AS nw "
-                f"WHERE s.kind = 'x' AND s.layer < {n}",
+                f"SELECT {carry}, s.x AS x, {rms_norm('s.x', 'nw.vec')} AS h "
+                f"FROM r AS s CROSS JOIN {self.vector_rel('attn_norm', L)} AS nw "
+                f"WHERE s.kind = 'x' AND s.layer < g_n_layer",
             ),
             (
                 "qkv",
                 f"SELECT {agg}, any(s.x) AS x, {q} AS q, {k} AS k, {v} AS v\n"
                 f"FROM h1 AS s\nCROSS JOIN {self._weights(['attn_q', 'attn_k', 'attn_v'])}\nGROUP BY s.t",
             ),
-            ("rot", f"SELECT {carry}, s.x AS x, {rq} AS q, {rk} AS k, s.v AS v FROM qkv AS s{norms}"),
+            (
+                "rot",
+                f"SELECT {carry}, s.x AS x, {rq} AS q, {rk} AS k, s.v AS v FROM qkv AS s\n"
+                f"LEFT JOIN {self.vector_rel('attn_q_norm', L)} AS qn ON qn.layer = s.layer\n"
+                f"LEFT JOIN {self.vector_rel('attn_k_norm', L)} AS kn ON kn.layer = s.layer",
+            ),
             # every key/value up to the token's position: the cached ones of this layer and the new
             # ones (a new token also sees the new tokens before it), gathered by a running window
             (
@@ -248,7 +249,7 @@ FROM
         FROM rot AS s
         UNION ALL
         SELECT 0, toUInt32(0), c.pos, toInt32(0), toUInt32(0), {EMPTY}, {EMPTY}, c.x, c.v
-        FROM r AS c WHERE c.kind = 'kv' AND c.layer IN {self.L}
+        FROM r AS c WHERE c.kind = 'kv' AND c.layer IN {L}
     )
     WINDOW w AS (ORDER BY pos ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
 )
@@ -256,17 +257,19 @@ WHERE new = 1""",
             ),
             (
                 "x1",
-                f"SELECT {agg}, any(s.k) AS k, any(s.v) AS v, {residual_add('any(s.x)', o, rs)} AS x\n"
+                f"SELECT {agg}, any(s.k) AS k, any(s.v) AS v, {residual_add('any(s.x)', o)} AS x\n"
                 f"FROM att AS s\nCROSS JOIN {self._weights(['attn_output'])}\nGROUP BY s.t",
             ),
             (
                 "h2",
-                f"SELECT {carry}, s.k AS k, s.v AS v, s.x AS x, {rms_norm('s.x', 'nw.vec', c.rms_eps)} AS h "
-                f"FROM x1 AS s CROSS JOIN {vector_rel(self.model, 'ffn_norm', self.L)} AS nw",
+                f"SELECT {carry}, s.k AS k, s.v AS v, s.x AS x, {rms_norm('s.x', 'nw.vec')} AS h "
+                f"FROM x1 AS s CROSS JOIN {self.vector_rel('ffn_norm', L)} AS nw",
             ),
-        ]
-        if c.n_expert:
-            routed = f"""
+            # the n_expert_used experts with the highest router logits, weighted by the softmax of
+            # those logits. A dense model has one expert with a zero key: weight exp(0) / exp(0) = 1.
+            (
+                "routed",
+                f"""
 SELECT t, pos, layer, lim, k, v, x, h, expert, e / sum(e) OVER (PARTITION BY t) AS w
 FROM
 (
@@ -275,15 +278,12 @@ FROM
     (
         SELECT {carry}, s.k AS k, s.v AS v, s.x AS x, s.h AS h, ro.expert AS expert, dotProduct(ro.key, s.h) AS logit
         FROM h2 AS s
-        CROSS JOIN (SELECT expert, key FROM router WHERE model = {m} AND layer IN {self.L}) AS ro
+        CROSS JOIN (SELECT expert, key FROM router WHERE model = {m} AND layer IN {L}) AS ro
         ORDER BY t, logit DESC
-        LIMIT {int(c.n_expert_used)} BY t
+        LIMIT g_n_expert_used BY t
     )
-)"""
-        else:  # dense: every token goes to expert 0 with weight 1
-            routed = f"SELECT {carry}, s.k AS k, s.v AS v, s.x AS x, s.h AS h, toUInt16(0) AS expert, toFloat64(1) AS w FROM h2 AS s"
-        ctes += [
-            ("routed", routed),
+)""",
+            ),
             # the neurons are the left side: the hash table is built from the few routed rows,
             # and only the chosen experts' neurons pass the join
             (
@@ -296,13 +296,13 @@ FROM
     SELECT wt.t AS t, wt.pos AS pos, wt.layer AS layer, wt.lim AS lim, wt.k AS k, wt.v AS v, wt.x AS x,
            n.value AS value, dotProduct(n.gate, wt.h) AS gs,
            wt.w * (gs / (1 + exp(-gs))) * dotProduct(n.up, wt.h) AS c
-    FROM (SELECT expert, gate, up, value FROM ffn_neurons WHERE model = {m} AND layer IN {self.L}) AS n
+    FROM (SELECT expert, gate, up, value FROM ffn_neurons WHERE model = {m} AND layer IN {L}) AS n
     INNER JOIN routed AS wt ON wt.expert = n.expert
 )
 GROUP BY t""",
             ),
         ]
-        x2 = residual_add("f.x", "f.out", rs)
+        x2 = residual_add("f.x", "f.out")
         return (
             with_sql(ctes)
             + f"""SELECT kd AS o_kind, if(kd = 'kv', layer, layer + 1) AS o_layer, t AS o_t, pos AS o_pos, 0 AS o_token,
@@ -316,21 +316,20 @@ ARRAY JOIN ['kv', 'x'] AS kd"""
         per position, and for the last position (unless the limit or a stop token is reached) the
         chosen token's embedding as the 'x' row of layer 0 at the next position. The big tables are
         the left side of their joins, so an idle head (no rows on the right) reads neither."""
-        c, m, n = self.cfg, _quote(self.model), self.cfg.n_layer
-        stop = f" AND g.next NOT IN ({', '.join(map(str, self.stop))})" if self.stop else ""
+        m = self.m
         ctes = [
             (
                 "f",
-                f"SELECT s.t AS t, s.pos AS pos, s.lim AS lim, {rms_norm('s.x', 'nw.vec', c.rms_eps)} AS h, toUInt8(1) AS one "
-                f"FROM r AS s CROSS JOIN {vector_rel(self.model, 'output_norm', -1)} AS nw "
-                f"WHERE s.kind = 'x' AND s.layer = {n}",
+                f"SELECT s.t AS t, s.pos AS pos, s.lim AS lim, {rms_norm('s.x', 'nw.vec')} AS h, toUInt8(1) AS one "
+                f"FROM r AS s CROSS JOIN {self.vector_rel('output_norm', '(-1)')} AS nw "
+                f"WHERE s.kind = 'x' AND s.layer = g_n_layer",
             ),
             (
                 "lg",
                 f"""
 SELECT f.t AS t, any(f.pos) AS pos, any(f.lim) AS lim,
        argMax(u.token_id, dotProduct(u.vec, f.h)) AS next,
-       arrayMap(p -> toFloat32(p.2 / {_f(c.logit_scale)}), arraySort(groupArray((u.token_id, dotProduct(u.vec, f.h))))) AS logits
+       arrayMap(p -> toFloat32(p.2 / g_logit_scale), arraySort(groupArray((u.token_id, dotProduct(u.vec, f.h))))) AS logits
 FROM (SELECT token_id, vec, toUInt8(1) AS one FROM unembed WHERE model = {m}) AS u
 INNER JOIN f ON f.one = u.one
 GROUP BY f.t""",
@@ -338,14 +337,14 @@ GROUP BY f.t""",
             (
                 "nx",
                 "SELECT g.t AS t, g.pos AS pos, g.lim AS lim, g.next AS next, g.logits AS logits, "
-                f"g.t = max(g.t) OVER () AND g.pos + 1 < g.lim{stop} AS more FROM lg AS g",
+                f"g.t = max(g.t) OVER () AND g.pos + 1 < g.lim AND NOT has({self.stop}, g.next) AS more FROM lg AS g",
             ),
         ]
         return (
             with_sql(ctes)
-            + f"""SELECT kd AS o_kind, if(kd = 'tok', {n}, 0) AS o_layer, if(kd = 'tok', g.t, 0) AS o_t, g.pos + 1 AS o_pos,
+            + f"""SELECT kd AS o_kind, if(kd = 'tok', g_n_layer, 0) AS o_layer, if(kd = 'tok', g.t, 0) AS o_t, g.pos + 1 AS o_pos,
        if(kd = 'tok', g.next, 0) AS o_token,
-       if(kd = 'tok', g.logits, arrayMap(e -> toFloat32(e * {_f(c.embedding_scale)}), v.vec)) AS o_x,
+       if(kd = 'tok', g.logits, arrayMap(e -> toFloat32(e * g_embedding_scale), v.vec)) AS o_x,
        {EMPTY} AS o_v, g.lim AS o_lim
 FROM (SELECT token_id, vec FROM vocab WHERE model = {m}) AS v
 INNER JOIN nx AS g ON g.next = v.token_id
@@ -362,11 +361,15 @@ FROM
 {union}
 )"""
 
-    def n_steps(self, n_new: int) -> int:
-        return (n_new + 1) * (self.cfg.n_layer + 1)
+    @staticmethod
+    def n_steps(n_new: int) -> int:
+        """A bound on the recursion depth: one step per layer and one for the head, per token."""
+        return (n_new + 1) * (MAX_LAYERS + 1)
 
     def recursive_cte(self, prompt: list[int] | str, n_new: int | str) -> str:
-        return f"""WITH RECURSIVE r AS
+        return f"""WITH RECURSIVE
+{self.hyper()},
+r AS
 (
 {self._anchor(prompt, n_new)}
 UNION ALL
@@ -376,8 +379,7 @@ UNION ALL
 
     def _generated(self, n_new: int | str) -> str:
         """Condition on 'tok' rows of r: the generated tokens (not the prompt's), without stop tokens."""
-        stop = f" AND r.token NOT IN ({', '.join(map(str, self.stop))})" if self.stop else ""
-        return f"r.kind = 'tok' AND r.pos >= r.lim - {self.n_sql(n_new)} AND r.pos < r.lim{stop}"
+        return f"r.kind = 'tok' AND r.pos >= r.lim - {self.n_sql(n_new)} AND r.pos < r.lim AND NOT has({self.stop}, r.token)"
 
     def tokens_select(self, prompt: list[int] | str, n_new: int | str, max_new: int | None = None) -> str:
         """A SELECT returning one value: the generated token ids, Array(UInt32). For use as a scalar
@@ -391,54 +393,36 @@ UNION ALL
             + f"SETTINGS max_recursive_cte_evaluation_depth = {self.n_steps(max_new) + 10}"
         )
 
-    def query(self, prompt: list[int] | str, n_new: int, output: str = "logits") -> str:
-        """The one SELECT. ``output="logits"``: JSON rows (pos, token, logits) for every position;
-        ``output="text"``: just the generated text, decoded from ``vocab`` (byte-level BPE:
-        'Ġ' -> space, 'Ċ' -> newline; other non-ASCII bytes stay as BPE symbols)."""
-        if output == "text":
-            select = f"""SELECT replaceAll(replaceAll(arrayStringConcat(arrayMap(p -> p.2, arraySort(groupArray((r.pos, v.text))))), 'Ġ', ' '), 'Ċ', '\\n') AS text
-FROM r INNER JOIN (SELECT token_id, text FROM vocab WHERE model = {_quote(self.model)}) AS v ON v.token_id = r.token
-WHERE {self._generated(n_new)}"""
-            fmt = "TSVRaw"
-        elif output == "logits":
-            select, fmt = "SELECT pos, token, x FROM r WHERE kind = 'tok' ORDER BY pos", "JSONCompactEachRow"
-        else:
-            raise ValueError(f"output must be 'logits' or 'text', not {output!r}")
-        return f"""{self.recursive_cte(prompt, n_new)}{select}
+    def query(self, prompt: list[int] | str, n_new: int) -> str:
+        """The one SELECT, returning JSON rows (pos, token, logits) for every position."""
+        return f"""{self.recursive_cte(prompt, n_new)}SELECT pos, token, x FROM r WHERE kind = 'tok' ORDER BY pos
 SETTINGS max_recursive_cte_evaluation_depth = {self.n_steps(n_new) + 10}
-FORMAT {fmt}
+FORMAT JSONCompactEachRow
 """
 
 
-def function_sqls(model: str, cfg, stop: tuple[int, ...], n_new: int, max_tokens: int) -> list[str]:
-    """CREATE FUNCTION llm_generate and queryLLM for ``model``. ``n_new``: queryLLM's answer length;
-    ``max_tokens``: the most llm_generate makes (bounds the recursion depth)."""
+def function_sqls(n_new: int = 32, max_tokens: int = 256) -> list[str]:
+    """CREATE FUNCTION llm_generate and queryLLM, the same for every model. ``n_new``: queryLLM's
+    answer length; ``max_tokens``: the most llm_generate makes (bounds the recursion depth)."""
     # parameter names must not appear as identifiers in the body: a SQL function substitutes them
     # everywhere (a parameter called "model" would replace the column in WHERE model = ...)
-    m, p, n = "llm_model_", "llm_prompt_", "llm_max_tokens_"
-    guard = f"throwIf({m} != {_quote(model)}, 'llm_generate is installed for model ' || {_quote(model)})"
-    # the model name llm_tokenize and llm_chat get is the checked one: an argument is evaluated
-    # before the function, so a wrong model fails here, with llm_generate's message
-    checked = f"if({guard} = 0, {m}, '')"
-    tokens = RecursiveSQL(model, cfg, stop).tokens_select(
-        f"llm_tokenize({checked}, {p})", f"least(toUInt32({n}), {int(max_tokens)})", max_new=max_tokens
+    m, p, n, q = "llm_model_", "llm_prompt_", "llm_max_tokens_", "llm_question_"
+    # llm_tokenize fails for a model that is not in models
+    tokens = RecursiveSQL(m).tokens_select(
+        f"llm_tokenize({m}, {p})", f"least(toUInt32({n}), {int(max_tokens)})", max_new=max_tokens
     )
-    q = "llm_question_"
     return [
         f"CREATE OR REPLACE FUNCTION llm_generate AS ({m}, {p}, {n}) -> (\n{tokens}\n)",
         f"CREATE OR REPLACE FUNCTION queryLLM AS ({m}, {q}) -> "
-        f"llm_detokenize({m}, llm_generate({m}, llm_chat({checked}, {q}), {int(n_new)}))",
+        f"llm_detokenize({m}, llm_generate({m}, llm_chat({m}, {q}), {int(n_new)}))",
     ]
 
 
-def functions_sql(gguf: str | Path, model: str, n_new: int = 32, max_tokens: int = 256) -> str:
-    """The CREATE FUNCTION statements for ``model``, as they appear in sql/schema.sql: the tokenizer
-    and chat template (llm_tokenize, llm_detokenize, llm_apply_template, llm_chat), then
-    llm_generate and queryLLM."""
+def functions_sql(n_new: int = 32, max_tokens: int = 256) -> str:
+    """Every CREATE FUNCTION statement, as it appears in sql/schema.sql: the tokenizer and chat
+    template (llm_tokenize, llm_detokenize, llm_apply_template, llm_chat), then llm_generate and
+    queryLLM. None depends on a model: they read the model's row of ``models``."""
     from .tokenizer import function_sqls as tokenizer_sqls
 
-    g = GGUFModel(gguf)
-    cfg = Config.from_gguf(g)
-    sqls = tokenizer_sqls()
-    sqls += function_sqls(model, cfg, cfg.stop_tokens(g), n_new, max(n_new, max_tokens))
+    sqls = tokenizer_sqls() + function_sqls(n_new, max(n_new, max_tokens))
     return "".join(s + ";\n\n" for s in sqls)

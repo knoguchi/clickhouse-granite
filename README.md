@@ -23,7 +23,7 @@ The blog post [I asked ClickHouse for the capital of Japan](https://knoguchi.git
 |---|---|
 | `sql/schema.sql` | The tables and the functions: `llm_tokenize`, `llm_detokenize`, `llm_chat`, `llm_apply_template`, `llm_generate` and `queryLLM` |
 | `config/` | ClickHouse server config and the OpenAI-compatible HTTP handler |
-| `clickhouse_granite/` | The Python loader that fills the tables from a GGUF file, and the generator of the SQL functions |
+| `clickhouse_granite/` | The Python loader that fills the tables from a GGUF file, and the generator of the functions in `sql/schema.sql` |
 
 ## Installation
 
@@ -98,20 +98,18 @@ clickhouse local --path data/granite --format TSVRaw --query "SELECT queryLLM('g
 
 ## Other models
 
-The loader and the function generator also take Qwen3 (`qwen3`) and Qwen3 MoE (`qwen3moe`) GGUF files.
-Each model gets its own data directory, and `clickhouse-granite functions` makes its functions.
-For Qwen3 0.6B, download `Qwen3-0.6B-Q8_0.gguf` from [Qwen/Qwen3-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF) into `models/`.
+The loader also takes Qwen3 (`qwen3`) and Qwen3 MoE (`qwen3moe`) GGUF files.
+The functions are the same for every model: they read the model's hyperparameters, tokenizer and chat template from the `models` table, so one database holds several models and the first argument picks one.
+For Qwen3 0.6B, download `Qwen3-0.6B-Q8_0.gguf` from [Qwen/Qwen3-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF) into `models/` and load it next to Granite.
 
 ```bash
-clickhouse local --path data/qwen3 --queries-file sql/schema.sql
-uv run clickhouse-granite load models/Qwen3-0.6B-Q8_0.gguf --db data/qwen3 --model qwen3
-uv run clickhouse-granite functions models/Qwen3-0.6B-Q8_0.gguf --model qwen3 > data/qwen3.sql
-clickhouse local --path data/qwen3 --queries-file data/qwen3.sql
-clickhouse local --path data/qwen3 --format TSVRaw --query "SELECT queryLLM('qwen3', 'What is the capital of Japan?')"
+uv run clickhouse-granite load models/Qwen3-0.6B-Q8_0.gguf --db data/granite --model qwen3
+clickhouse local --path data/granite --format Vertical --query "SELECT queryLLM('granite', 'What is the capital of Japan?') AS granite, queryLLM('qwen3', 'What is the capital of Japan?') AS qwen3"
 ```
 
 ```
-The capital of Japan is **Osaka City**.
+granite: The capital of Japan is Tokyo. It's the largest city in Japan and has been the country's capital since 1868. Tok
+qwen3:   The capital of Japan is **Osaka City**.
 ```
 
 That is Qwen3 0.6B's own greedy answer: llama.cpp gives the same tokens.

@@ -15,9 +15,7 @@ def main(argv: list[str] | None = None) -> int:
     ld.add_argument("--db", required=True, help="ClickHouse data directory, with sql/schema.sql already run on it")
     ld.add_argument("--model", default="granite", help="model name stored in every row (default: granite)")
 
-    fn = sub.add_parser("functions", help="print CREATE FUNCTION llm_generate and queryLLM for a GGUF model")
-    fn.add_argument("gguf", help="the GGUF file (only its hyperparameters are read)")
-    fn.add_argument("--model", default="granite")
+    fn = sub.add_parser("functions", help="print the CREATE FUNCTION statements of sql/schema.sql")
     fn.add_argument("--n", type=int, default=32, help="most tokens queryLLM generates")
     fn.add_argument("--max-tokens", type=int, default=256, help="most tokens llm_generate generates")
 
@@ -29,7 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         from .sql import functions_sql
 
-        sys.stdout.write(functions_sql(a.gguf, a.model, a.n, a.max_tokens))
+        sys.stdout.write(functions_sql(a.n, a.max_tokens))
     return 0
 
 

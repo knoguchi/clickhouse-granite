@@ -268,13 +268,48 @@ def load_merges(gguf_path: str | Path, db_path: str | Path, model: str, log=prin
     log(f"  merges: {len(pairs)}")
 
 
+def model_row(model: str, g) -> dict:
+    """The row of ``models`` for a GGUF file: hyperparameters, stop tokens, tokenizer and chat template."""
+    from .reader import Config
+    from .tokenizer import tokenizer_row
+
+    c = Config.from_gguf(g)
+    return dict(
+        model=model,
+        arch=c.arch,
+        n_layer=c.n_layer,
+        n_head=c.n_head,
+        n_head_kv=c.n_head_kv,
+        head_dim=c.head_dim,
+        rope_base=c.rope_base,
+        rope_neox=int(c.rope_neox),
+        rms_eps=c.rms_eps,
+        attn_scale=c.attn_scale,
+        embedding_scale=c.embedding_scale,
+        residual_scale=c.residual_scale,
+        logit_scale=c.logit_scale,
+        n_expert_used=max(1, c.n_expert_used),
+        stop=list(c.stop_tokens(g)),
+        **tokenizer_row(g),
+    )
+
+
+def _sql_value(v) -> str:
+    from .tokenizer import lit
+
+    if isinstance(v, str):
+        return lit(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(map(str, v)) + "]"
+    return repr(v)  # ints, and floats exactly (repr round-trips)
+
+
 def load_model_row(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
-    """Write the model's row of ``models``: its pre-tokenizer and chat template."""
+    """Write the model's row of ``models``."""
     from .reader import GGUFModel
-    from .tokenizer import lit, model_row
 
     row = model_row(model, GGUFModel(gguf_path))
-    values = ", ".join(lit(v) if isinstance(v, str) else str(int(v)) for v in row.values())
+    values = ", ".join(_sql_value(v) for v in row.values())
     m = _quote(model)
     run_clickhouse(
         db_path,
@@ -288,7 +323,7 @@ def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print)
     """Load everything inference needs straight from the GGUF, one layer at a time.
 
     Writes ``ffn_neurons`` (gate, up, value per neuron; experts included, a dense FFN as expert 0),
-    ``router`` (MoE only), then ``vectors``, the attention ``weights``, ``vocab`` and ``unembed``.
+    ``router`` (one zero key for a dense FFN), then ``vectors``, the attention ``weights``, ``vocab`` and ``unembed``.
     """
     import tempfile
 
@@ -335,11 +370,8 @@ def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print)
                 path,
             )
             sql = f"INSERT INTO ffn_neurons SELECT * FROM file({_quote(str(path))}, Parquet);"
-            if not moe:
-                run_clickhouse(db, sql)
-                log(f"  layer {layer}: dense, {n_ff} neurons")
-                continue
-            R = g.dequantized(p + "ffn_gate_inp.weight")
+            # a dense FFN is one expert with a zero router key: its router weight is exp(0) / exp(0) = 1
+            R = g.dequantized(p + "ffn_gate_inp.weight") if moe else np.zeros((1, G.shape[2]), np.float32)
             rpath = Path(tmp) / "router.parquet"
             pq.write_table(
                 pa.table(

@@ -34,7 +34,7 @@ FORMAT RawBLOB</query>
       <methods>GET</methods>
       <handler>
         <type>predefined_query_handler</type>
-        <query>SELECT concat('{"object":"list","data":[{"id":', toJSONString('granite'), ',"object":"model","created":0,"owned_by":"clickhouse"}]}') FORMAT RawBLOB</query>
+        <query>SELECT concat('{"object":"list","data":[', arrayStringConcat(arrayMap(m -> concat('{"id":', toJSONString(m), ',"object":"model","created":0,"owned_by":"clickhouse"}'), arraySort(groupArray(toString(model)))), ','), ']}') FROM models FORMAT RawBLOB</query>
         <content_type>application/json; charset=utf-8</content_type>
       </handler>
     </rule>

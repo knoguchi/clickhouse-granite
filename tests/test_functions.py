@@ -27,7 +27,7 @@ def installed(tiny_moe, tmp_path):
     path, _ = tiny_moe
     shutil.copytree(REPO / "config", tmp_path / "config")
     db = make_db(path, tmp_path / "data" / "granite")
-    run_clickhouse(db, functions_sql(path, "granite", n_new=3, max_tokens=3))
+    run_clickhouse(db, functions_sql(n_new=3, max_tokens=3))
     return tmp_path, Model(GGUFModel(path))
 
 
@@ -75,10 +75,9 @@ def test_query_llm_matches_numpy(installed):
 
 def test_query_llm_other_model_is_an_error(installed):
     root, _ = installed
-    with pytest.raises(RuntimeError, match="installed for model granite"):
-        query(root, "SELECT queryLLM('other', 't1')")
-    with pytest.raises(RuntimeError, match="unknown model"):
-        query(root, "SELECT llm_tokenize('other', 't1')")
+    for sql in ("SELECT queryLLM('other', 't1')", "SELECT llm_generate('other', 't1', 3)", "SELECT llm_tokenize('other', 't1')"):
+        with pytest.raises(RuntimeError, match="unknown model"):
+            query(root, sql)
 
 
 def _post(url: str, body: dict) -> tuple[int, str, str]:

@@ -137,8 +137,8 @@ def template_kind(g: GGUFModel) -> str:
 NEVER = r"[^\s\S]"
 
 
-def model_row(model: str, g: GGUFModel) -> dict:
-    """The row of ``models`` for a GGUF file: its pre-tokenizer and chat template."""
+def tokenizer_row(g: GGUFModel) -> dict:
+    """The tokenizer's part of a ``models`` row: its pre-tokenizer and chat template."""
     if g.field_value("tokenizer.ggml.model") != "gpt2":
         raise NotImplementedError("only byte-level BPE (tokenizer.ggml.model = gpt2) is supported")
     pre = g.field_value("tokenizer.ggml.pre")
@@ -146,7 +146,6 @@ def model_row(model: str, g: GGUFModel) -> dict:
         raise NotImplementedError(f"pre-tokenizer {pre!r} is not supported, only {', '.join(PRE)}")
     p = PRE[pre]
     return dict(
-        model=model,
         pre_digits=p["digits"] or NEVER,
         pre_words=p["words"],
         lookahead_newline=int(p["newline"]),

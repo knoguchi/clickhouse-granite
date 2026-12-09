@@ -25,7 +25,7 @@ def loaded(tiny_any, tmp_path):
 
 
 def generate(db, m, stop=()):
-    sql = RecursiveSQL("m", m.cfg, stop).query(PROMPT, N_NEW)
+    sql = RecursiveSQL("'m'", stop).query(PROMPT, N_NEW)
     rows = [json.loads(line) for line in run_clickhouse(db, sql).splitlines()]
     tokens = [tok for pos, tok, _ in rows if len(PROMPT) <= pos < len(PROMPT) + N_NEW]
     return tokens, np.array([x for _, _, x in rows], dtype=np.float32)
@@ -40,7 +40,7 @@ def greedy(m):
 
 def test_query_is_one_pure_select(loaded):
     _, m = loaded
-    sql = RecursiveSQL("m", m.cfg).query(PROMPT, N_NEW)
+    sql = RecursiveSQL("'m'").query(PROMPT, N_NEW)
     assert sql.startswith("WITH RECURSIVE")
     assert ";" not in sql
     assert not re.search(r"\b(INSERT|CREATE|ALTER|DROP)\b", sql)
@@ -70,5 +70,5 @@ def test_schema_has_the_generated_functions(capsys):
     """sql/schema.sql carries exactly what `clickhouse-granite functions` prints for Granite."""
     from clickhouse_granite.cli import main
 
-    main(["functions", str(GRANITE_GGUF)])
+    main(["functions"])
     assert capsys.readouterr().out in (REPO / "sql" / "schema.sql").read_text()
