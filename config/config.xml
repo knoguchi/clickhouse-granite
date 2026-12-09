@@ -1,10 +1,10 @@
 <!-- ClickHouse server config for running the model. Start the server from the repository root
      with this file as its config file. config.d/http_handlers.xml is merged in automatically. -->
 <clickhouse>
-    <path>data/granite/</path>
-    <tmp_path>data/granite/tmp/</tmp_path>
-    <user_files_path>data/granite/user_files/</user_files_path>
-    <format_schema_path>data/granite/format_schemas/</format_schema_path>
+    <path>data/llm/</path>
+    <tmp_path>data/llm/tmp/</tmp_path>
+    <user_files_path>data/llm/user_files/</user_files_path>
+    <format_schema_path>data/llm/format_schemas/</format_schema_path>
 
     <listen_host>127.0.0.1</listen_host>
     <http_port>18123</http_port>
@@ -12,8 +12,8 @@
 
     <logger>
         <level>information</level>
-        <log>data/granite-server.log</log>
-        <errorlog>data/granite-server.err.log</errorlog>
+        <log>data/llm-server.log</log>
+        <errorlog>data/llm-server.err.log</errorlog>
     </logger>
 
     <users>

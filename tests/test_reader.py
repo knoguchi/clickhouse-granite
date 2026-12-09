@@ -4,7 +4,7 @@ from gguf import GGMLQuantizationType
 from gguf.quants import dequantize, quantize
 
 from conftest import TOKENS, TYPES
-from clickhouse_granite.reader import GGUFModel, parse_tensor_name
+from clickhouse_llm.reader import GGUFModel, parse_tensor_name
 
 
 @pytest.mark.parametrize(

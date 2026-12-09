@@ -1,4 +1,4 @@
-"""clickhouse-granite: fill the tables from a GGUF file, or print the CREATE FUNCTION statements."""
+"""clickhouse-llm: fill the tables from a GGUF file, or print the CREATE FUNCTION statements."""
 
 from __future__ import annotations
 
@@ -7,13 +7,13 @@ import sys
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="clickhouse-granite")
+    p = argparse.ArgumentParser(prog="clickhouse-llm")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     ld = sub.add_parser("load", help="fill the tables of sql/schema.sql from a GGUF file")
     ld.add_argument("gguf")
     ld.add_argument("--db", required=True, help="ClickHouse data directory, with sql/schema.sql already run on it")
-    ld.add_argument("--model", default="granite", help="model name stored in every row (default: granite)")
+    ld.add_argument("--model", required=True, help="the model's name: the first argument of queryLLM")
 
     dr = sub.add_parser("drop", help="remove a model from a data directory")
     dr.add_argument("--db", required=True)

@@ -1,7 +1,6 @@
 """queryLLM, the llm_ functions and the HTTP API, set up from sql/ and config/ as the README does, on
 a tiny model with a tiny byte-level BPE tokenizer (tiny_tokenizer.py). Every function is an SQL
-function: nothing else runs. The tiny model is installed under the name "granite" so the static
-config applies."""
+function: nothing else runs. The tiny model is installed under the name "granite"."""
 
 import json
 import shutil
@@ -11,9 +10,9 @@ import pytest
 import tiny_tokenizer as tt
 from conftest import REPO, make_db
 from reference import Model
-from clickhouse_granite.load import run_clickhouse
-from clickhouse_granite.reader import GGUFModel
-from clickhouse_granite.sql import functions_sql
+from clickhouse_llm.load import run_clickhouse
+from clickhouse_llm.reader import GGUFModel
+from clickhouse_llm.sql import functions_sql
 
 pytestmark = pytest.mark.skipif(shutil.which("clickhouse") is None, reason="clickhouse not installed")
 
@@ -22,11 +21,11 @@ QUESTION = "the abc ab 12  thee"
 
 @pytest.fixture
 def installed(tiny_moe, tmp_path):
-    """tmp_path/config: the repository's config/; tmp_path/data/granite: the database, with the
+    """tmp_path/config: the repository's config/; tmp_path/data/llm: the database, with the
     functions made for the tiny model."""
     path, _ = tiny_moe
     shutil.copytree(REPO / "config", tmp_path / "config")
-    db = make_db(path, tmp_path / "data" / "granite")
+    db = make_db(path, tmp_path / "data" / "llm")
     run_clickhouse(db, functions_sql(n_new=3, max_tokens=3))
     return tmp_path, Model(GGUFModel(path))
 
@@ -36,7 +35,7 @@ def query(root, sql):
     import subprocess
 
     res = subprocess.run(
-        ["clickhouse", "local", "--path", "data/granite", "--query", sql],
+        ["clickhouse", "local", "--path", "data/llm", "--query", sql],
         cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL,
     )
     if res.returncode:

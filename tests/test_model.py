@@ -5,7 +5,7 @@ import pytest
 
 from conftest import MOE, MOE_VOCAB, QWEN
 from reference import Model, rms_norm, rope, route
-from clickhouse_granite.reader import Config, GGUFModel
+from clickhouse_llm.reader import Config, GGUFModel
 
 IDS = [0, 1, 4, 5, 6, 3, 2, 7, 0, 4]
 

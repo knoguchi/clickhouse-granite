@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from clickhouse_granite.reader import Config, GGUFModel
+from clickhouse_llm.reader import Config, GGUFModel
 
 
 def silu(x: np.ndarray) -> np.ndarray:

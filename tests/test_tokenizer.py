@@ -11,8 +11,8 @@ import pytest
 
 import tiny_tokenizer as tt
 from conftest import GRANITE_GGUF, QWEN3_GGUF, REPO, make_tokenizer_db, needs_granite, needs_qwen3, write_moe_gguf, write_qwen_gguf
-from clickhouse_granite.load import run_clickhouse
-from clickhouse_granite.tokenizer import lit
+from clickhouse_llm.load import run_clickhouse
+from clickhouse_llm.tokenizer import lit
 
 pytestmark = pytest.mark.skipif(shutil.which("clickhouse") is None, reason="clickhouse not installed")
 

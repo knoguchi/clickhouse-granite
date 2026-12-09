@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import re
 
-from clickhouse_granite.tokenizer import byte_symbols
+from clickhouse_llm.tokenizer import byte_symbols
 
 MERGES = [("a", "b"), ("Ġ", "a"), ("Ġa", "b"), ("t", "h"), ("Ġ", "th"), ("e", "e")]
 

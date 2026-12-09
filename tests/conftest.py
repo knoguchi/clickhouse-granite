@@ -225,8 +225,8 @@ needs_granite = pytest.mark.skipif(not GRANITE_GGUF.exists(), reason=f"{GRANITE_
 
 
 def make_db(gguf, path, model: str = "granite"):
-    """A data directory set up as the README does: sql/schema.sql, then `clickhouse-granite load`."""
-    from clickhouse_granite.load import load_gguf, run_clickhouse
+    """A data directory set up as the README does: sql/schema.sql, then `clickhouse-llm load`."""
+    from clickhouse_llm.load import load_gguf, run_clickhouse
 
     run_clickhouse(path, (REPO / "sql" / "schema.sql").read_text())
     load_gguf(gguf, path, model, log=lambda *a: None)
@@ -245,9 +245,9 @@ def make_tokenizer_db(gguf, path, model: str):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from clickhouse_granite.load import load_merges, load_model_row, run_clickhouse
-    from clickhouse_granite.reader import GGUFModel
-    from clickhouse_granite.tokenizer import function_sqls
+    from clickhouse_llm.load import load_merges, load_model_row, run_clickhouse
+    from clickhouse_llm.reader import GGUFModel
+    from clickhouse_llm.tokenizer import function_sqls
 
     run_clickhouse(path, (REPO / "sql" / "schema.sql").read_text())
     g = GGUFModel(gguf)

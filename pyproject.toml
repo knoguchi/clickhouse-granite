@@ -1,7 +1,7 @@
 [project]
-name = "clickhouse-granite"
+name = "clickhouse-llm"
 version = "0.1.0"
-description = "Run IBM Granite inside one ClickHouse SELECT: weights as tables, generation as a recursive CTE"
+description = "Run an LLM inside one ClickHouse SELECT: weights as tables, generation as a recursive CTE, tokenization in SQL"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [project.scripts]
-clickhouse-granite = "clickhouse_granite.cli:main"
+clickhouse-llm = "clickhouse_llm.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]
@@ -21,7 +21,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["clickhouse_granite"]
+packages = ["clickhouse_llm"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -9,9 +9,9 @@ import pytest
 
 from conftest import GRANITE_GGUF, REPO, make_db, needs_granite
 from reference import Model
-from clickhouse_granite.load import run_clickhouse
-from clickhouse_granite.reader import GGUFModel
-from clickhouse_granite.sql import RecursiveSQL
+from clickhouse_llm.load import run_clickhouse
+from clickhouse_llm.reader import GGUFModel
+from clickhouse_llm.sql import RecursiveSQL
 
 pytestmark = pytest.mark.skipif(shutil.which("clickhouse") is None, reason="clickhouse not installed")
 
@@ -67,8 +67,8 @@ def test_generation_stops_at_stop_token(loaded):
 
 @needs_granite
 def test_schema_has_the_generated_functions(capsys):
-    """sql/schema.sql carries exactly what `clickhouse-granite functions` prints for Granite."""
-    from clickhouse_granite.cli import main
+    """sql/schema.sql carries exactly what `clickhouse-llm functions` prints for Granite."""
+    from clickhouse_llm.cli import main
 
     main(["functions"])
     assert capsys.readouterr().out in (REPO / "sql" / "schema.sql").read_text()
@@ -78,7 +78,7 @@ def test_two_models_in_one_database(tmp_path):
     """Two models side by side: the model name picks one; each partition is one part after the
     load, with no replaced parts left; dropping one model leaves the other."""
     from conftest import write_moe_gguf, write_qwen_gguf
-    from clickhouse_granite.load import drop, load_gguf
+    from clickhouse_llm.load import drop, load_gguf
 
     g, q = tmp_path / "g.gguf", tmp_path / "q.gguf"
     write_moe_gguf(g)

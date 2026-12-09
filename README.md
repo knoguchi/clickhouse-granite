@@ -1,4 +1,4 @@
-# clickhouse-granite
+# clickhouse-llm
 
 ## Purpose
 
@@ -23,7 +23,7 @@ The blog post [I asked ClickHouse for the capital of Japan](https://knoguchi.git
 |---|---|
 | `sql/schema.sql` | The tables and the functions: `llm_tokenize`, `llm_detokenize`, `llm_chat`, `llm_apply_template`, `llm_generate` and `queryLLM` |
 | `config/` | ClickHouse server config and the OpenAI-compatible HTTP handler |
-| `clickhouse_granite/` | The Python loader that fills the tables from a GGUF file, and the generator of the functions in `sql/schema.sql` |
+| `clickhouse_llm/` | The Python loader that fills the tables from a GGUF file, and the generator of the functions in `sql/schema.sql` |
 
 ## Installation
 
@@ -38,13 +38,13 @@ Download `granite-3.1-1b-a400m-instruct-Q8_0.gguf` from
 Run all commands from the repository root. Create the tables and functions in a new data directory.
 
 ```bash
-clickhouse local --path data/granite --queries-file sql/schema.sql
+clickhouse local --path data/llm --queries-file sql/schema.sql
 ```
 
 Fill the tables from the GGUF file: the weights, the vocabulary and the tokenizer's BPE merges. This takes about a minute and about 3.7 GB of disk.
 
 ```bash
-uv run clickhouse-granite load models/granite-3.1-1b-a400m-instruct-Q8_0.gguf --db data/granite
+uv run clickhouse-llm load models/granite-3.1-1b-a400m-instruct-Q8_0.gguf --db data/llm --model granite
 ```
 
 ## Running
@@ -93,7 +93,7 @@ curl -s http://127.0.0.1:18731/v1/chat/completions -H 'Content-Type: application
 Without a server, `clickhouse local` can run the same query while the database is not open elsewhere.
 
 ```bash
-clickhouse local --path data/granite --format TSVRaw --query "SELECT queryLLM('granite', 'What is the capital of Japan?')"
+clickhouse local --path data/llm --format TSVRaw --query "SELECT queryLLM('granite', 'What is the capital of Japan?')"
 ```
 
 ## Other models
@@ -103,8 +103,8 @@ The functions are the same for every model: they read the model's hyperparameter
 For Qwen3 0.6B, download `Qwen3-0.6B-Q8_0.gguf` from [Qwen/Qwen3-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF) into `models/` and load it next to Granite.
 
 ```bash
-uv run clickhouse-granite load models/Qwen3-0.6B-Q8_0.gguf --db data/granite --model qwen3-0.6b
-clickhouse local --path data/granite --format Vertical --query "SELECT queryLLM('granite', 'What is the capital of Japan?') AS granite, queryLLM('qwen3-0.6b', 'What is the capital of Japan?') AS qwen3_0_6b"
+uv run clickhouse-llm load models/Qwen3-0.6B-Q8_0.gguf --db data/llm --model qwen3-0.6b
+clickhouse local --path data/llm --format Vertical --query "SELECT queryLLM('granite', 'What is the capital of Japan?') AS granite, queryLLM('qwen3-0.6b', 'What is the capital of Japan?') AS qwen3_0_6b"
 ```
 
 ```
@@ -119,7 +119,7 @@ Every table is partitioned by model.
 Loading a model ends by merging its partition into one part per table, so no merge starts later in the middle of a query, and removing a model drops its partitions.
 
 ```bash
-uv run clickhouse-granite drop --db data/granite --model qwen3-0.6b
+uv run clickhouse-llm drop --db data/llm --model qwen3-0.6b
 ```
 
 | Model | Tables | Answer above | Machine |
