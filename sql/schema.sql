@@ -1,4 +1,7 @@
 -- The tables the model runs from, and the SQL functions that run it.
+-- Every table is partitioned by model: a model is loaded, compacted (OPTIMIZE ... PARTITION FINAL)
+-- and dropped (ALTER TABLE ... DROP PARTITION) on its own. The tables are written once, so parts
+-- replaced by a merge are removed right away (old_parts_lifetime, cleanup_delay_period).
 -- Run this file on an empty data directory, then fill the tables with `clickhouse-granite load`.
 -- Every table carries `model` so several models can live side by side.
 
@@ -11,7 +14,8 @@ CREATE TABLE IF NOT EXISTS vocab
     token_type UInt8,
     vec        Array(Float32)
 )
-ENGINE = MergeTree ORDER BY (model, token_id);
+ENGINE = MergeTree PARTITION BY model ORDER BY (model, token_id)
+SETTINGS old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0;
 
 -- One row per model: its hyperparameters, and what its tokenizer and chat template need besides
 -- vocab and merges. Every function reads the model's row, so one database holds several models.
@@ -45,7 +49,8 @@ CREATE TABLE IF NOT EXISTS models
     system_default    String,  -- the system message when there is none ('' for no system turn)
     strip_think       UInt8    -- assistant messages keep only the text after </think> (Qwen3)
 )
-ENGINE = MergeTree ORDER BY model;
+ENGINE = MergeTree PARTITION BY model ORDER BY model
+SETTINGS old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0;
 
 -- BPE merges of the tokenizer: the pair (left, right) becomes left || right. Lower rank merges first;
 -- rank starts at 1, so that 0 (the default of a LEFT JOIN) means "no merge".
@@ -56,7 +61,8 @@ CREATE TABLE IF NOT EXISTS merges
     right String,
     rank  UInt32
 )
-ENGINE = MergeTree ORDER BY (model, left, right);
+ENGINE = MergeTree PARTITION BY model ORDER BY (model, left, right)
+SETTINGS old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0;
 
 -- Output projection (copied from vocab when the model ties embeddings).
 CREATE TABLE IF NOT EXISTS unembed
@@ -65,7 +71,8 @@ CREATE TABLE IF NOT EXISTS unembed
     token_id UInt32,
     vec      Array(Float32)
 )
-ENGINE = MergeTree ORDER BY (model, token_id);
+ENGINE = MergeTree PARTITION BY model ORDER BY (model, token_id)
+SETTINGS old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0;
 
 -- Attention projections (attn_q, attn_k, attn_v, attn_output); one row per output dimension.
 CREATE TABLE IF NOT EXISTS weights
@@ -77,7 +84,8 @@ CREATE TABLE IF NOT EXISTS weights
     row_id UInt32,
     vec    Array(Float32)
 )
-ENGINE = MergeTree ORDER BY (model, tensor, layer, expert, row_id);
+ENGINE = MergeTree PARTITION BY model ORDER BY (model, tensor, layer, expert, row_id)
+SETTINGS old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0;
 
 -- One row per FFN neuron: the key/value view of SwiGLU.
 --   out = Σ_i silu(gate_i · h) * (up_i · h) * value_i
@@ -92,10 +100,10 @@ CREATE TABLE IF NOT EXISTS ffn_neurons
     up        Array(Float32),
     value     Array(Float32)
 )
-ENGINE = MergeTree ORDER BY (model, layer, expert, neuron_id)
+ENGINE = MergeTree PARTITION BY model ORDER BY (model, layer, expert, neuron_id)
 -- small fixed granules so that selecting a few experts reads only their rows
 -- (adaptive granularity would make ~800-row granules that straddle experts)
-SETTINGS index_granularity = 32, index_granularity_bytes = 0;
+SETTINGS index_granularity = 32, index_granularity_bytes = 0, old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0;
 
 -- 1-D tensors: normalisation weights (attn_norm, ffn_norm, output_norm) and biases.
 CREATE TABLE IF NOT EXISTS vectors
@@ -105,7 +113,8 @@ CREATE TABLE IF NOT EXISTS vectors
     layer Int32,                          -- -1 outside blocks
     vec   Array(Float32)
 )
-ENGINE = MergeTree ORDER BY (model, kind, layer);
+ENGINE = MergeTree PARTITION BY model ORDER BY (model, kind, layer)
+SETTINGS old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0;
 
 -- MoE router: one key per expert; router logit = key · h. A dense FFN has one expert with a zero key.
 CREATE TABLE IF NOT EXISTS router
@@ -115,8 +124,8 @@ CREATE TABLE IF NOT EXISTS router
     expert UInt16,
     key    Array(Float32)
 )
-ENGINE = MergeTree ORDER BY (model, layer, expert)
-SETTINGS index_granularity = 32, index_granularity_bytes = 0;
+ENGINE = MergeTree PARTITION BY model ORDER BY (model, layer, expert)
+SETTINGS index_granularity = 32, index_granularity_bytes = 0, old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0;
 
 -- The functions, all SQL user-defined functions: nothing runs outside ClickHouse. None depends on
 -- a model: each reads the model's row of models, and its weights, vocab and merges, by the model name.

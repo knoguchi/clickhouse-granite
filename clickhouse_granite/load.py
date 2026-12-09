@@ -119,7 +119,7 @@ def load_vectors(gguf_path: str | Path, db_path: str | Path, model: str, log=pri
         )
         run_clickhouse(
             db,
-            f"ALTER TABLE vectors DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
+            f"ALTER TABLE vectors DROP PARTITION {m};"
             + f"\nINSERT INTO vectors SELECT * FROM file({_quote(str(path))}, Parquet);",
         )
     log(f"  vectors: {len(infos)} ({', '.join(sorted({i.kind for i in infos}))})")
@@ -142,10 +142,9 @@ def load_attention(gguf_path: str | Path, db_path: str | Path, model: str, log=p
     db = Path(db_path)
     db.mkdir(parents=True, exist_ok=True)
     m = _quote(model)
-    kinds = ", ".join(_quote(k) for k in ATTENTION_KINDS)
     run_clickhouse(
         db,
-        f"ALTER TABLE weights DELETE WHERE model = {m} AND tensor IN ({kinds}) SETTINGS mutations_sync = 1;",
+        f"ALTER TABLE weights DROP PARTITION {m};",
     )
     infos = [i for i in g.tensor_infos() if i.kind in ATTENTION_KINDS]
     with tempfile.TemporaryDirectory() as tmp:
@@ -210,8 +209,8 @@ def load_embeddings(gguf_path: str | Path, db_path: str | Path, model: str, log=
             vpath,
         )
         sql = (
-            f"ALTER TABLE vocab DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
-            + f"\nALTER TABLE unembed DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
+            f"ALTER TABLE vocab DROP PARTITION {m};"
+            + f"\nALTER TABLE unembed DROP PARTITION {m};"
             + f"\nINSERT INTO vocab SELECT * FROM file({_quote(str(vpath))}, Parquet);"
         )
         if g.has_tensor("output.weight"):
@@ -262,7 +261,7 @@ def load_merges(gguf_path: str | Path, db_path: str | Path, model: str, log=prin
         )
         run_clickhouse(
             db_path,
-            f"ALTER TABLE merges DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
+            f"ALTER TABLE merges DROP PARTITION {m};"
             + f"\nINSERT INTO merges SELECT * FROM file({_quote(str(path))}, Parquet);",
         )
     log(f"  merges: {len(pairs)}")
@@ -313,7 +312,7 @@ def load_model_row(gguf_path: str | Path, db_path: str | Path, model: str, log=p
     m = _quote(model)
     run_clickhouse(
         db_path,
-        f"ALTER TABLE models DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
+        f"ALTER TABLE models DROP PARTITION {m};"
         f"\nINSERT INTO models ({', '.join(row)}) VALUES ({values});",
     )
     log(f"  models: {model}")
@@ -339,8 +338,7 @@ def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print)
     m = _quote(model)
     run_clickhouse(
         db,
-        f"ALTER TABLE ffn_neurons DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
-        + f"\nALTER TABLE router DELETE WHERE model = {m} SETTINGS mutations_sync = 1;",
+        f"ALTER TABLE ffn_neurons DROP PARTITION {m};" + f"\nALTER TABLE router DROP PARTITION {m};",
     )
 
     layers = sorted({i.layer for i in g.tensor_infos() if i.layer >= 0})
@@ -399,3 +397,28 @@ def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print)
     load_embeddings(gguf_path, db_path, model, log=log)
     load_merges(gguf_path, db_path, model, log=log)
     load_model_row(gguf_path, db_path, model, log=log)
+    compact(db_path, model, log=log)
+
+
+TABLES = ("vocab", "unembed", "weights", "ffn_neurons", "vectors", "router", "merges", "models")
+
+
+def compact(db_path: str | Path, model: str, log=print) -> None:
+    """Merge the model's partition of every table into one part, so that no merge starts later, in
+    the middle of a query (clickhouse-local would stop it half-way and leave its files behind).
+    Replaced parts are removed only while a session is open (old_parts_lifetime of the tables), so
+    short sessions wait until none is left, for at most a minute."""
+    m = _quote(model)
+    run_clickhouse(db_path, "".join(f"OPTIMIZE TABLE {t} PARTITION {m} FINAL;\n" for t in TABLES))
+    old = "SELECT count() FROM system.parts WHERE database = currentDatabase() AND active = 0 FORMAT TSV"
+    for _ in range(30):
+        if int(run_clickhouse(db_path, f"SELECT sleep(2) FORMAT Null;\n{old}").strip()) == 0:
+            break
+    log(f"  compacted {model}")
+
+
+def drop(db_path: str | Path, model: str, log=print) -> None:
+    """Remove a model: its partition of every table."""
+    m = _quote(model)
+    run_clickhouse(db_path, "".join(f"ALTER TABLE {t} DROP PARTITION {m};\n" for t in TABLES))
+    log(f"  dropped {model}")

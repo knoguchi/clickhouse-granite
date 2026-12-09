@@ -72,3 +72,31 @@ def test_schema_has_the_generated_functions(capsys):
 
     main(["functions"])
     assert capsys.readouterr().out in (REPO / "sql" / "schema.sql").read_text()
+
+
+def test_two_models_in_one_database(tmp_path):
+    """Two models side by side: the model name picks one; each partition is one part after the
+    load, with no replaced parts left; dropping one model leaves the other."""
+    from conftest import write_moe_gguf, write_qwen_gguf
+    from clickhouse_granite.load import drop, load_gguf
+
+    g, q = tmp_path / "g.gguf", tmp_path / "q.gguf"
+    write_moe_gguf(g)
+    write_qwen_gguf(q, moe=False)
+    db = make_db(g, tmp_path / "db", "tiny-granite")
+    load_gguf(q, db, "tiny-qwen3", log=lambda *a: None)
+    for name, path in (("tiny-granite", g), ("tiny-qwen3", q)):
+        m = Model(GGUFModel(path))
+        rows = [json.loads(line) for line in run_clickhouse(db, RecursiveSQL(f"'{name}'").query(PROMPT, N_NEW)).splitlines()]
+        np.testing.assert_allclose(np.array([x for _, _, x in rows], dtype=np.float32), m.forward(greedy(m)), rtol=1e-4, atol=1e-4)
+    parts = run_clickhouse(
+        db,
+        "SELECT table, partition, countIf(active), countIf(NOT active) FROM system.parts "
+        "WHERE database = currentDatabase() GROUP BY table, partition FORMAT JSONCompactEachRow",
+    )
+    parts = [json.loads(line) for line in parts.splitlines()]
+    assert {p[1] for p in parts} == {"tiny-granite", "tiny-qwen3"}
+    assert all(p[2] == 1 and p[3] == 0 for p in parts), parts
+    drop(db, "tiny-granite", log=lambda *a: None)
+    left = run_clickhouse(db, "SELECT DISTINCT model FROM vocab UNION DISTINCT SELECT model FROM models FORMAT TSV").split()
+    assert left == ["tiny-qwen3"]

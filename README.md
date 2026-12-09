@@ -115,6 +115,13 @@ qwen3_0_6b: The capital of Japan is **Osaka City**.
 That is Qwen3 0.6B's own greedy answer: llama.cpp gives the same tokens.
 The chat template turns thinking off, so the answer starts right away.
 
+Every table is partitioned by model.
+Loading a model ends by merging its partition into one part per table, so no merge starts later in the middle of a query, and removing a model drops its partitions.
+
+```bash
+uv run clickhouse-granite drop --db data/granite --model qwen3-0.6b
+```
+
 | Model | Tables | Answer above | Machine |
 |---|---|---|---|
 | Granite 3.1 1B-A400M | 3.7 GB | 111 s, 32 tokens | Apple Silicon Mac |

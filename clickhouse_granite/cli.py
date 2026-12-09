@@ -15,6 +15,10 @@ def main(argv: list[str] | None = None) -> int:
     ld.add_argument("--db", required=True, help="ClickHouse data directory, with sql/schema.sql already run on it")
     ld.add_argument("--model", default="granite", help="model name stored in every row (default: granite)")
 
+    dr = sub.add_parser("drop", help="remove a model from a data directory")
+    dr.add_argument("--db", required=True)
+    dr.add_argument("--model", required=True)
+
     fn = sub.add_parser("functions", help="print the CREATE FUNCTION statements of sql/schema.sql")
     fn.add_argument("--n", type=int, default=32, help="most tokens queryLLM generates")
     fn.add_argument("--max-tokens", type=int, default=256, help="most tokens llm_generate generates")
@@ -24,6 +28,10 @@ def main(argv: list[str] | None = None) -> int:
         from .load import load_gguf
 
         load_gguf(a.gguf, a.db, a.model)
+    elif a.cmd == "drop":
+        from .load import drop
+
+        drop(a.db, a.model)
     else:
         from .sql import functions_sql
 
