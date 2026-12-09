@@ -77,7 +77,7 @@ def test_query_llm_other_model_is_an_error(installed):
     root, _ = installed
     with pytest.raises(RuntimeError, match="installed for model granite"):
         query(root, "SELECT queryLLM('other', 't1')")
-    with pytest.raises(RuntimeError, match="installed for model granite"):
+    with pytest.raises(RuntimeError, match="unknown model"):
         query(root, "SELECT llm_tokenize('other', 't1')")
 
 
@@ -160,6 +160,6 @@ def test_chat_completions_errors(api):
     url, _ = api
     body = {"model": "granite", "messages": [{"role": "user", "content": QUESTION}]}
     status, _, text = _post(url + "/v1/chat/completions", {**body, "model": "other"})
-    assert status != 200 and "installed for model granite" in text
+    assert status != 200 and "unknown model" in text
     status, _, text = _post(url + "/v1/chat/completions", {**body, "stream": True})
     assert status != 200 and "stream is not supported" in text

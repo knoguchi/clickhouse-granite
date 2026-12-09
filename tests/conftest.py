@@ -245,9 +245,9 @@ def make_tokenizer_db(gguf, path, model: str):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from clickhouse_granite.load import load_merges, run_clickhouse
+    from clickhouse_granite.load import load_merges, load_model_row, run_clickhouse
     from clickhouse_granite.reader import GGUFModel
-    from clickhouse_granite.tokenizer import TokenizerSQL
+    from clickhouse_granite.tokenizer import function_sqls
 
     run_clickhouse(path, (REPO / "sql" / "schema.sql").read_text())
     g = GGUFModel(gguf)
@@ -268,5 +268,6 @@ def make_tokenizer_db(gguf, path, model: str):
         )
         run_clickhouse(path, f"INSERT INTO vocab SELECT * FROM file('{f}', Parquet)")
     load_merges(gguf, path, model, log=lambda *a: None)
-    run_clickhouse(path, "".join(s + ";\n" for s in TokenizerSQL(model, g).function_sqls()))
+    load_model_row(gguf, path, model, log=lambda *a: None)
+    run_clickhouse(path, "".join(s + ";\n" for s in function_sqls()))
     return path

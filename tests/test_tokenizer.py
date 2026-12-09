@@ -68,7 +68,7 @@ def test_tiny_chat(tiny):
 def test_other_model_is_an_error(tiny):
     _, db = tiny
     for sql in ("llm_tokenize('x', 'a')", "llm_detokenize('x', [1])", "llm_chat('x', 'a')", "llm_apply_template('x', '[]')"):
-        with pytest.raises(RuntimeError, match="installed for model m"):
+        with pytest.raises(RuntimeError, match="unknown model"):
             run_clickhouse(db, f"SELECT {sql}")
 
 

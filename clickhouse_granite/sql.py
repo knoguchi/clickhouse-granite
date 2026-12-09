@@ -435,10 +435,10 @@ def functions_sql(gguf: str | Path, model: str, n_new: int = 32, max_tokens: int
     """The CREATE FUNCTION statements for ``model``, as they appear in sql/schema.sql: the tokenizer
     and chat template (llm_tokenize, llm_detokenize, llm_apply_template, llm_chat), then
     llm_generate and queryLLM."""
-    from .tokenizer import TokenizerSQL
+    from .tokenizer import function_sqls as tokenizer_sqls
 
     g = GGUFModel(gguf)
     cfg = Config.from_gguf(g)
-    sqls = TokenizerSQL(model, g).function_sqls()
+    sqls = tokenizer_sqls()
     sqls += function_sqls(model, cfg, cfg.stop_tokens(g), n_new, max(n_new, max_tokens))
     return "".join(s + ";\n\n" for s in sqls)

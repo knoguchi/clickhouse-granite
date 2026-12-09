@@ -268,6 +268,22 @@ def load_merges(gguf_path: str | Path, db_path: str | Path, model: str, log=prin
     log(f"  merges: {len(pairs)}")
 
 
+def load_model_row(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
+    """Write the model's row of ``models``: its pre-tokenizer and chat template."""
+    from .reader import GGUFModel
+    from .tokenizer import lit, model_row
+
+    row = model_row(model, GGUFModel(gguf_path))
+    values = ", ".join(lit(v) if isinstance(v, str) else str(int(v)) for v in row.values())
+    m = _quote(model)
+    run_clickhouse(
+        db_path,
+        f"ALTER TABLE models DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
+        f"\nINSERT INTO models ({', '.join(row)}) VALUES ({values});",
+    )
+    log(f"  models: {model}")
+
+
 def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
     """Load everything inference needs straight from the GGUF, one layer at a time.
 
@@ -350,3 +366,4 @@ def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print)
     load_attention(gguf_path, db_path, model, log=log)
     load_embeddings(gguf_path, db_path, model, log=log)
     load_merges(gguf_path, db_path, model, log=log)
+    load_model_row(gguf_path, db_path, model, log=log)
