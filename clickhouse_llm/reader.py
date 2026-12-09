@@ -96,7 +96,13 @@ class GGUFModel:
     def token_types(self) -> list[int]:
         return self.field_value("tokenizer.ggml.token_type") or []
 
+# The GGUF architectures (general.architecture) the loader reads. These are llama.cpp's names for a
+# kind of network, not model names: Qwen3 0.6B is a qwen3, Qwen3 30B-A3B a qwen3moe.
 ARCHS = ("granitemoe", "qwen3", "qwen3moe")
+
+# GGUF doesn't record which elements RoPE pairs up; llama.cpp decides by architecture
+# (llama_model_rope_type). These rotate the two halves of a head, the rest adjacent elements.
+NEOX_ROPE = {"qwen3", "qwen3moe"}
 
 
 @dataclass(frozen=True)
@@ -131,7 +137,6 @@ class Config:
         )
         n_embd, n_head = int(g("embedding_length")), int(g("attention.head_count"))
         head_dim = int(g("attention.key_length", n_embd // n_head))
-        granite = arch == "granitemoe"
         return cls(
             arch=arch,
             n_layer=int(g("block_count")),
@@ -148,8 +153,8 @@ class Config:
             logit_scale=float(g("logit_scale", 1.0)),
             n_expert=int(g("expert_count", 0)),
             n_expert_used=int(g("expert_used_count", 0)),
-            qk_norm=not granite,
-            rope_neox=not granite,
+            qk_norm=m.has_tensor("blk.0.attn_q_norm.weight"),
+            rope_neox=arch in NEOX_ROPE,
         )
 
     def stop_tokens(self, m: GGUFModel) -> tuple[int, ...]:

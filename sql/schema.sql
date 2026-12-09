@@ -1,6 +1,6 @@
 -- The tables the model runs from, and the SQL functions that run it.
--- Every table is partitioned by model: a model is loaded, compacted (OPTIMIZE ... PARTITION FINAL)
--- and dropped (ALTER TABLE ... DROP PARTITION) on its own. The tables are written once, so parts
+-- Every table but models is partitioned by model: a model is loaded, compacted (OPTIMIZE ...
+-- PARTITION FINAL) and dropped (ALTER TABLE ... DROP PARTITION) on its own. The tables are written once, so parts
 -- replaced by a merge are removed right away (old_parts_lifetime, cleanup_delay_period).
 -- Run this file on an empty data directory, then fill the tables with `clickhouse-llm load`.
 -- Every table carries `model` so several models can live side by side.
@@ -49,8 +49,7 @@ CREATE TABLE IF NOT EXISTS models
     system_default    String,  -- the system message when there is none ('' for no system turn)
     strip_think       UInt8    -- assistant messages keep only the text after </think> (Qwen3)
 )
-ENGINE = MergeTree PARTITION BY model ORDER BY model
-SETTINGS old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0;
+ENGINE = EmbeddedRocksDB PRIMARY KEY model;  -- a key-value table: loading a model again replaces its row
 
 -- BPE merges of the tokenizer: the pair (left, right) becomes left || right. Lower rank merges first;
 -- rank starts at 1, so that 0 (the default of a LEFT JOIN) means "no merge".
