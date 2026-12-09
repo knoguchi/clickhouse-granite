@@ -1,4 +1,4 @@
-"""Granite MoE forward pass in numpy, read straight from a GGUF file. The tests compare the SQL
+"""Granite MoE / Qwen3 / Qwen3 MoE forward pass in numpy, read straight from a GGUF file. The tests compare the SQL
 generation against it."""
 
 from __future__ import annotations
@@ -16,17 +16,19 @@ def rms_norm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
     return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps) * w
 
 
-def rope(x: np.ndarray, base: float) -> np.ndarray:
-    """x: (n_head, T, head_dim) at positions 0..T-1. Adjacent pairs (2m, 2m+1) are rotated by
-    pos * base^(-2m / head_dim), as llama.cpp does for Granite."""
+def rope(x: np.ndarray, base: float, neox: bool = False) -> np.ndarray:
+    """x: (n_head, T, head_dim) at positions 0..T-1. Pair m is rotated by pos * base^(-2m / head_dim).
+    The pairs are adjacent elements (2m, 2m+1), as llama.cpp does for Granite, or with ``neox`` the
+    two halves of the head (m, m + head_dim/2), as for Qwen3."""
     _, T, d = x.shape
     inv = base ** (-np.arange(d // 2, dtype=np.float64) * 2 / d)
     ang = np.arange(T, dtype=np.float64)[:, None] * inv[None, :]
     cos, sin = np.cos(ang).astype(np.float32), np.sin(ang).astype(np.float32)
-    x1, x2 = x[..., 0::2], x[..., 1::2]
+    a, b = (slice(0, d // 2), slice(d // 2, d)) if neox else (slice(0, d, 2), slice(1, d, 2))
+    x1, x2 = x[..., a], x[..., b]
     out = np.empty_like(x)
-    out[..., 0::2] = x1 * cos - x2 * sin
-    out[..., 1::2] = x2 * cos + x1 * sin
+    out[..., a] = x1 * cos - x2 * sin
+    out[..., b] = x2 * cos + x1 * sin
     return out
 
 
@@ -50,8 +52,11 @@ class Model:
         return self._cache[name]
 
     def moe(self, layer: int, h: np.ndarray) -> np.ndarray:
-        """Route each token to its top-k experts and mix their outputs."""
+        """Route each token to its top-k experts and mix their outputs (a dense FFN: just apply it)."""
         p = f"blk.{layer}."
+        if not self.cfg.n_expert:
+            G, U, D = (self.w(p + f"ffn_{n}.weight") for n in ("gate", "up", "down"))
+            return (silu(h @ G.T) * (h @ U.T)) @ D.T
         idx, wts = route(h @ self.w(p + "ffn_gate_inp.weight").T, self.cfg.n_expert_used)
         G, U, D = (self.w(p + f"ffn_{n}_exps.weight") for n in ("gate", "up", "down"))
         out = np.zeros_like(h, dtype=np.float32)
@@ -68,7 +73,10 @@ class Model:
         q = (h @ self.w(p + "attn_q.weight").T).reshape(T, c.n_head, c.head_dim).transpose(1, 0, 2)
         k = (h @ self.w(p + "attn_k.weight").T).reshape(T, c.n_head_kv, c.head_dim).transpose(1, 0, 2)
         v = (h @ self.w(p + "attn_v.weight").T).reshape(T, c.n_head_kv, c.head_dim).transpose(1, 0, 2)
-        q, k = rope(q, c.rope_base), rope(k, c.rope_base)
+        if c.qk_norm:
+            q = rms_norm(q, self.w(p + "attn_q_norm.weight"), c.rms_eps)
+            k = rms_norm(k, self.w(p + "attn_k_norm.weight"), c.rms_eps)
+        q, k = rope(q, c.rope_base, c.rope_neox), rope(k, c.rope_base, c.rope_neox)
         rep = c.n_head // c.n_head_kv
         k, v = np.repeat(k, rep, axis=0), np.repeat(v, rep, axis=0)
         scores = (q @ k.transpose(0, 2, 1)) * c.attn_scale
@@ -76,7 +84,7 @@ class Model:
         scores = scores - scores.max(axis=-1, keepdims=True)
         att = np.exp(scores)
         att /= att.sum(axis=-1, keepdims=True)
-        out = (att @ v).transpose(1, 0, 2).reshape(T, c.n_embd)
+        out = (att @ v).transpose(1, 0, 2).reshape(T, c.n_head * c.head_dim)
         return out @ self.w(p + "attn_output.weight").T
 
     def forward(self, token_ids: list[int]) -> np.ndarray:

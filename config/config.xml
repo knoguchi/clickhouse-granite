@@ -16,11 +16,6 @@
         <errorlog>data/granite-server.err.log</errorlog>
     </logger>
 
-    <!-- llm_tokenize, llm_detokenize, llm_chat and llm_apply_template call llama-server.
-         The server reads user_scripts_path relative to <path>, so it points back to config/. -->
-    <user_defined_executable_functions_config>config/llm_functions.xml</user_defined_executable_functions_config>
-    <user_scripts_path>../../config/</user_scripts_path>
-
     <users>
         <default>
             <password></password>

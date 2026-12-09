@@ -96,6 +96,9 @@ class GGUFModel:
     def token_types(self) -> list[int]:
         return self.field_value("tokenizer.ggml.token_type") or []
 
+ARCHS = ("granitemoe", "qwen3", "qwen3moe")
+
+
 @dataclass(frozen=True)
 class Config:
     arch: str
@@ -104,41 +107,55 @@ class Config:
     n_ff: int
     n_head: int
     n_head_kv: int
+    head_dim: int
     rope_base: float
     rms_eps: float
     attn_scale: float
     embedding_scale: float
     residual_scale: float
     logit_scale: float               # logits are divided by this
-    n_expert: int
+    n_expert: int                    # 0 for a dense FFN
     n_expert_used: int
-
-    @property
-    def head_dim(self) -> int:
-        return self.n_embd // self.n_head
+    qk_norm: bool                    # RMSNorm on each head of q and k before RoPE (Qwen3)
+    rope_neox: bool                  # rotate (i, i + head_dim/2) instead of adjacent pairs (2m, 2m+1)
 
     @classmethod
     def from_gguf(cls, m: GGUFModel) -> "Config":
-        """Hyperparameters of a Granite MoE (``granitemoe``) GGUF file."""
+        """Hyperparameters of a Granite MoE (``granitemoe``), Qwen3 (``qwen3``) or Qwen3 MoE
+        (``qwen3moe``) GGUF file."""
         arch = m.field_value("general.architecture")
-        if arch != "granitemoe":
-            raise NotImplementedError(f"architecture {arch!r} is not supported, only granitemoe")
+        if arch not in ARCHS:
+            raise NotImplementedError(f"architecture {arch!r} is not supported, only {', '.join(ARCHS)}")
         g = lambda k, default=None: (  # noqa: E731
             v if (v := m.field_value(f"{arch}.{k}")) is not None else default
         )
+        n_embd, n_head = int(g("embedding_length")), int(g("attention.head_count"))
+        head_dim = int(g("attention.key_length", n_embd // n_head))
+        granite = arch == "granitemoe"
         return cls(
             arch=arch,
             n_layer=int(g("block_count")),
-            n_embd=int(g("embedding_length")),
-            n_ff=int(g("feed_forward_length")),
-            n_head=int(g("attention.head_count")),
-            n_head_kv=int(g("attention.head_count_kv")),
-            rope_base=float(g("rope.freq_base")),
+            n_embd=n_embd,
+            n_ff=int(g("expert_feed_forward_length", g("feed_forward_length"))),
+            n_head=n_head,
+            n_head_kv=int(g("attention.head_count_kv", n_head)),
+            head_dim=head_dim,
+            rope_base=float(g("rope.freq_base", 10000.0)),
             rms_eps=float(g("attention.layer_norm_rms_epsilon")),
-            attn_scale=float(g("attention.scale")),
+            attn_scale=float(g("attention.scale", head_dim**-0.5)),
             embedding_scale=float(g("embedding_scale", 1.0)),
             residual_scale=float(g("residual_scale", 1.0)),
             logit_scale=float(g("logit_scale", 1.0)),
-            n_expert=int(g("expert_count")),
-            n_expert_used=int(g("expert_used_count")),
+            n_expert=int(g("expert_count", 0)),
+            n_expert_used=int(g("expert_used_count", 0)),
+            qk_norm=not granite,
+            rope_neox=not granite,
         )
+
+    def stop_tokens(self, m: GGUFModel) -> tuple[int, ...]:
+        """Token ids that end generation: the end-of-sequence token, and for chat models the
+        end-of-turn and end-of-text tokens, which llama.cpp also stops at."""
+        ids = [m.field_value(f"tokenizer.ggml.{k}_token_id") for k in ("eos", "eot")]
+        toks = m.tokens()
+        ids += [toks.index(t) for t in ("<|im_end|>", "<|endoftext|>") if t in toks]
+        return tuple(sorted({int(i) for i in ids if i is not None}))

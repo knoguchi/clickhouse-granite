@@ -1,14 +1,14 @@
-"""queryLLM, the llm_ UDFs and the HTTP API, set up from sql/ and config/ as the README does, on a
-tiny model. A stand-in llama-server knows the synthetic vocabulary ("t0", "t1", ...): text "t1 t4"
-<-> ids [1, 4]. The tiny model is installed under the name "granite" so the static config applies."""
+"""queryLLM, the llm_ functions and the HTTP API, set up from sql/ and config/ as the README does, on
+a tiny model with a tiny byte-level BPE tokenizer (tiny_tokenizer.py). Every function is an SQL
+function: nothing else runs. The tiny model is installed under the name "granite" so the static
+config applies."""
 
 import json
 import shutil
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
+import tiny_tokenizer as tt
 from conftest import REPO, make_db
 from reference import Model
 from clickhouse_granite.load import run_clickhouse
@@ -17,85 +17,68 @@ from clickhouse_granite.sql import functions_sql
 
 pytestmark = pytest.mark.skipif(shutil.which("clickhouse") is None, reason="clickhouse not installed")
 
-
-class FakeLlama(BaseHTTPRequestHandler):
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.path == "/apply-template":
-            out = {"prompt": body["messages"][-1]["content"]}  # no template: the text itself
-        elif self.path == "/tokenize":
-            out = {"tokens": [int(w[1:]) for w in body["content"].split()]}
-        elif self.path == "/detokenize":
-            out = {"content": " ".join(f"t{i}" for i in body["tokens"])}
-        else:
-            self.send_error(404)
-            return
-        data = json.dumps(out).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    def log_message(self, *args):
-        pass
+QUESTION = "the abc ab 12  thee"
 
 
 @pytest.fixture
-def fake_llama():
-    srv = HTTPServer(("127.0.0.1", 0), FakeLlama)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{srv.server_address[1]}"
-    srv.shutdown()
-
-
-@pytest.fixture
-def installed(tiny_moe, tmp_path, fake_llama):
-    """tmp_path/config: the repository's config/ pointed at the stand-in llama-server;
-    tmp_path/data/granite: the database, with llm_generate and queryLLM made for the tiny model."""
+def installed(tiny_moe, tmp_path):
+    """tmp_path/config: the repository's config/; tmp_path/data/granite: the database, with the
+    functions made for the tiny model."""
     path, _ = tiny_moe
-    config = tmp_path / "config"
-    shutil.copytree(REPO / "config", config)
-    xml = config / "llm_functions.xml"
-    xml.write_text(xml.read_text().replace("http://127.0.0.1:18731", fake_llama))
+    shutil.copytree(REPO / "config", tmp_path / "config")
     db = make_db(path, tmp_path / "data" / "granite")
     run_clickhouse(db, functions_sql(path, "granite", n_new=3, max_tokens=3))
     return tmp_path, Model(GGUFModel(path))
 
 
 def query(root, sql):
-    """clickhouse-local on the database with the UDFs, as in the README."""
+    """clickhouse-local on the database, as in the README."""
     import subprocess
 
     res = subprocess.run(
-        ["clickhouse", "local", "--path", "data/granite", "--query", sql, "--",
-         "--user_defined_executable_functions_config=config/llm_functions.xml", "--user_scripts_path=config/"],
-        cwd=root, capture_output=True, text=True,
+        ["clickhouse", "local", "--path", "data/granite", "--query", sql],
+        cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL,
     )
     if res.returncode:
         raise RuntimeError(res.stderr)
     return res.stdout
 
 
+def greedy(m, prompt: list[int], n: int) -> list[int]:
+    """numpy greedy generation of up to n tokens, ending at a stop token (not returned)."""
+    stop = m.cfg.stop_tokens(m.gguf)
+    seq = list(prompt)
+    for _ in range(n):
+        seq.append(int(m.forward(seq)[-1].argmax()))
+        if seq[-1] in stop:
+            return seq[len(prompt) : -1]
+    return seq[len(prompt) :]
+
+
 def test_components(installed):
     root, _ = installed
-    out = query(root, "SELECT llm_chat('granite', 't1 t4'), llm_tokenize('granite', 't1 t4'), llm_detokenize('granite', [2, 9]) FORMAT TSV")
-    assert out.strip().split("\t") == ["t1 t4", "[1,4]", "t2 t9"]
+    prompt = tt.chat("granite", QUESTION)
+    ids = tt.tokenize("granite", prompt)
+    out = query(root, f"SELECT llm_chat('granite', '{QUESTION}') AS t FORMAT JSONEachRow")
+    assert json.loads(out)["t"] == prompt
+    out = query(root, f"SELECT llm_tokenize('granite', llm_chat('granite', '{QUESTION}')) AS t FORMAT JSONEachRow")
+    assert json.loads(out)["t"] == ids
+    out = query(root, f"SELECT llm_detokenize('granite', {ids}) AS t FORMAT JSONEachRow")
+    assert json.loads(out)["t"] == prompt
 
 
 def test_query_llm_matches_numpy(installed):
     root, m = installed
-    seq = [1, 4, 2, 9]
-    for _ in range(3):
-        seq.append(int(m.forward(seq)[-1].argmax()))
-    want = " ".join(f"t{i}" for i in seq[4:])
-    assert query(root, "SELECT queryLLM('granite', 't1 t4 t2 t9') FORMAT TSVRaw").strip() == want
+    want = tt.detokenize("granite", greedy(m, tt.tokenize("granite", tt.chat("granite", QUESTION)), 3))
+    assert query(root, f"SELECT queryLLM('granite', '{QUESTION}') FORMAT TSVRaw").rstrip("\n") == want
 
 
 def test_query_llm_other_model_is_an_error(installed):
     root, _ = installed
     with pytest.raises(RuntimeError, match="installed for model granite"):
         query(root, "SELECT queryLLM('other', 't1')")
+    with pytest.raises(RuntimeError, match="installed for model granite"):
+        query(root, "SELECT llm_tokenize('other', 't1')")
 
 
 def _post(url: str, body: dict) -> tuple[int, str, str]:
@@ -147,24 +130,24 @@ def test_chat_completions(api):
     import urllib.request
 
     url, m = api
-    seq = [1, 4, 2, 9]
-    for _ in range(3):
-        seq.append(int(m.forward(seq)[-1].argmax()))
-    body = {"model": "granite", "messages": [{"role": "user", "content": "t1 t4 t2 t9"}]}
+    prompt = tt.tokenize("granite", tt.chat("granite", QUESTION))
+    gen = greedy(m, prompt, 3)
+    body = {"model": "granite", "messages": [{"role": "user", "content": QUESTION}]}
 
     status, ctype, text = _post(url + "/v1/chat/completions", {**body, "max_tokens": 3})
     assert status == 200 and ctype.startswith("application/json"), text
     out = json.loads(text)
     assert out["object"] == "chat.completion" and out["model"] == "granite" and out["id"].startswith("chatcmpl-")
     choice = out["choices"][0]
-    assert choice["message"] == {"role": "assistant", "content": " ".join(f"t{i}" for i in seq[4:])}
-    assert choice["finish_reason"] == "length"  # stopped at max_tokens
-    assert out["usage"] == {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}
+    assert choice["message"] == {"role": "assistant", "content": tt.detokenize("granite", gen)}
+    assert choice["finish_reason"] == ("length" if len(gen) == 3 else "stop")
+    n = len(prompt)
+    assert out["usage"] == {"prompt_tokens": n, "completion_tokens": len(gen), "total_tokens": n + len(gen)}
 
     # max_tokens is read from the request
     out = json.loads(_post(url + "/v1/chat/completions", {**body, "max_tokens": 1})[2])
-    assert out["choices"][0]["message"]["content"] == f"t{seq[4]}"
-    assert out["usage"]["completion_tokens"] == 1
+    assert out["choices"][0]["message"]["content"] == tt.detokenize("granite", gen[:1])
+    assert out["usage"]["completion_tokens"] == len(gen[:1])
 
     # the other routes
     with urllib.request.urlopen(url + "/v1/models") as r:
@@ -175,7 +158,7 @@ def test_chat_completions(api):
 
 def test_chat_completions_errors(api):
     url, _ = api
-    body = {"model": "granite", "messages": [{"role": "user", "content": "t1"}]}
+    body = {"model": "granite", "messages": [{"role": "user", "content": QUESTION}]}
     status, _, text = _post(url + "/v1/chat/completions", {**body, "model": "other"})
     assert status != 200 and "installed for model granite" in text
     status, _, text = _post(url + "/v1/chat/completions", {**body, "stream": True})

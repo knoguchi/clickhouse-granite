@@ -54,20 +54,36 @@ def residual_add(x: str, f: str, s: float = 1.0) -> str:
     return f"arrayMap((a, b) -> toFloat32(a + {_f(s)} * b), {x}, {f})"
 
 
-def rope(x: str, pos: str, head_dim: int, base: float) -> str:
+def rope(x: str, pos: str, head_dim: int, base: float, neox: bool = False) -> str:
     """Rotary position embedding of every head in ``x`` (all heads concatenated) at position ``pos``.
 
     Element i belongs to head i / head_dim; j = i % head_dim is its index inside the head.
-Adjacent pairs (2m, 2m+1) are rotated, as llama.cpp does for Granite. Pair m turns by
-    pos * base^(-2m / head_dim).
+    Pair m turns by pos * base^(-2m / head_dim). The pairs are adjacent elements (2m, 2m+1), as
+    llama.cpp does for Granite, or with ``neox`` the two halves of the head (m, m + head_dim/2),
+    as for Qwen3.
     """
     hd = int(head_dim)
     j = f"(i % {hd})"
-    m = f"intDiv({j}, 2)"
-    # even: x cos - x[+1] sin; odd: x cos + x[-1] sin
-    partner = f"if({j} % 2 = 0, -{x}[i + 2], {x}[i])"
+    if neox:
+        half = hd // 2
+        m = f"({j} % {half})"
+        # first half: x cos - x[+half] sin; second half: x cos + x[-half] sin
+        partner = f"if({j} < {half}, -{x}[i + {half + 1}], {x}[i - {half - 1}])"
+    else:
+        m = f"intDiv({j}, 2)"
+        # even: x cos - x[+1] sin; odd: x cos + x[-1] sin
+        partner = f"if({j} % 2 = 0, -{x}[i + 2], {x}[i])"
     angle = f"(toFloat64({pos}) * pow({_f(base)}, -2 * {m} / {hd}))"
     return f"arrayMap(i -> toFloat32({x}[i + 1] * cos({angle}) + {partner} * sin({angle})), range(length({x})))"
+
+
+def head_rms_norm(x: str, w: str, head_dim: int, eps: float) -> str:
+    """RMSNorm of each head of ``x`` (heads concatenated) with the same weight ``w`` (head_dim)."""
+    hd = int(head_dim)
+    return (
+        f"arrayFlatten(arrayMap(hh -> arrayMap(sl -> {rms_norm('sl', w, eps)}, "
+        f"[arraySlice({x}, hh * {hd} + 1, {hd})])[1], range(intDiv(length({x}), {hd}))))"
+    )
 
 
 def layer_filter(layer: int | str) -> str:
@@ -188,8 +204,21 @@ WHERE c.kind = 'kv'"""
         k = self._proj("s", "h", "w.tensor = 'attn_k'")
         v = self._proj("s", "h", "w.tensor = 'attn_v'")
         o = self._proj("s", "att")
-        rq = rope("s.q", "s.pos", c.head_dim, c.rope_base)
-        rk = rope("s.k", "s.pos", c.head_dim, c.rope_base)
+        if c.qk_norm:
+            # the q/k RMSNorm of each head comes before RoPE; it is bound once per row with
+            # arrayMap(name -> ..., [value])[1], since RoPE reads each element twice
+            nq = head_rms_norm("s.q", "qn.vec", c.head_dim, c.rms_eps)
+            nk = head_rms_norm("s.k", "kn.vec", c.head_dim, c.rms_eps)
+            rq = f"arrayMap(qq -> {rope('qq', 's.pos', c.head_dim, c.rope_base, c.rope_neox)}, [{nq}])[1]"
+            rk = f"arrayMap(kk -> {rope('kk', 's.pos', c.head_dim, c.rope_base, c.rope_neox)}, [{nk}])[1]"
+            norms = (
+                f" CROSS JOIN {vector_rel(self.model, 'attn_q_norm', self.L)} AS qn"
+                f" CROSS JOIN {vector_rel(self.model, 'attn_k_norm', self.L)} AS kn"
+            )
+        else:
+            rq = rope("s.q", "s.pos", c.head_dim, c.rope_base, c.rope_neox)
+            rk = rope("s.k", "s.pos", c.head_dim, c.rope_base, c.rope_neox)
+            norms = ""
         ctes = [
             (
                 "h1",
@@ -202,7 +231,7 @@ WHERE c.kind = 'kv'"""
                 f"SELECT {agg}, any(s.x) AS x, {q} AS q, {k} AS k, {v} AS v\n"
                 f"FROM h1 AS s\nCROSS JOIN {self._weights(['attn_q', 'attn_k', 'attn_v'])}\nGROUP BY s.t",
             ),
-            ("rot", f"SELECT {carry}, s.x AS x, {rq} AS q, {rk} AS k, s.v AS v FROM qkv AS s"),
+            ("rot", f"SELECT {carry}, s.x AS x, {rq} AS q, {rk} AS k, s.v AS v FROM qkv AS s{norms}"),
             # every key/value up to the token's position: the cached ones of this layer and the new
             # ones (a new token also sees the new tokens before it), gathered by a running window
             (
@@ -236,10 +265,8 @@ WHERE new = 1""",
                 f"FROM x1 AS s CROSS JOIN {vector_rel(self.model, 'ffn_norm', self.L)} AS nw",
             ),
         ]
-        ctes += [
-            (
-                "routed",
-                f"""
+        if c.n_expert:
+            routed = f"""
 SELECT t, pos, layer, lim, k, v, x, h, expert, e / sum(e) OVER (PARTITION BY t) AS w
 FROM
 (
@@ -252,8 +279,11 @@ FROM
         ORDER BY t, logit DESC
         LIMIT {int(c.n_expert_used)} BY t
     )
-)""",
-            ),
+)"""
+        else:  # dense: every token goes to expert 0 with weight 1
+            routed = f"SELECT {carry}, s.k AS k, s.v AS v, s.x AS x, s.h AS h, toUInt16(0) AS expert, toFloat64(1) AS w FROM h2 AS s"
+        ctes += [
+            ("routed", routed),
             # the neurons are the left side: the hash table is built from the few routed rows,
             # and only the chosen experts' neurons pass the join
             (
@@ -387,9 +417,8 @@ def function_sqls(model: str, cfg, stop: tuple[int, ...], n_new: int, max_tokens
     # everywhere (a parameter called "model" would replace the column in WHERE model = ...)
     m, p, n = "llm_model_", "llm_prompt_", "llm_max_tokens_"
     guard = f"throwIf({m} != {_quote(model)}, 'llm_generate is installed for model ' || {_quote(model)})"
-    # the model name the UDF gets is the checked one: an argument is evaluated before the function,
-    # so a wrong model fails here, before a llama-server (which may serve another model) is asked.
-    # (An if() around the UDF calls does not help: constant UDF calls are folded before it.)
+    # the model name llm_tokenize and llm_chat get is the checked one: an argument is evaluated
+    # before the function, so a wrong model fails here, with llm_generate's message
     checked = f"if({guard} = 0, {m}, '')"
     tokens = RecursiveSQL(model, cfg, stop).tokens_select(
         f"llm_tokenize({checked}, {p})", f"least(toUInt32({n}), {int(max_tokens)})", max_new=max_tokens
@@ -403,9 +432,13 @@ def function_sqls(model: str, cfg, stop: tuple[int, ...], n_new: int, max_tokens
 
 
 def functions_sql(gguf: str | Path, model: str, n_new: int = 32, max_tokens: int = 256) -> str:
-    """The CREATE FUNCTION statements for ``model``, as they appear in sql/schema.sql."""
+    """The CREATE FUNCTION statements for ``model``, as they appear in sql/schema.sql: the tokenizer
+    and chat template (llm_tokenize, llm_detokenize, llm_apply_template, llm_chat), then
+    llm_generate and queryLLM."""
+    from .tokenizer import TokenizerSQL
+
     g = GGUFModel(gguf)
-    eos = g.field_value("tokenizer.ggml.eos_token_id")
-    stop = (int(eos),) if eos is not None else ()
-    sqls = function_sqls(model, Config.from_gguf(g), stop, n_new, max(n_new, max_tokens))
+    cfg = Config.from_gguf(g)
+    sqls = TokenizerSQL(model, g).function_sqls()
+    sqls += function_sqls(model, cfg, cfg.stop_tokens(g), n_new, max(n_new, max_tokens))
     return "".join(s + ";\n\n" for s in sqls)

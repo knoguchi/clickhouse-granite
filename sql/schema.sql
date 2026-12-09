@@ -13,6 +13,17 @@ CREATE TABLE IF NOT EXISTS vocab
 )
 ENGINE = MergeTree ORDER BY (model, token_id);
 
+-- BPE merges of the tokenizer: the pair (left, right) becomes left || right. Lower rank merges first;
+-- rank starts at 1, so that 0 (the default of a LEFT JOIN) means "no merge".
+CREATE TABLE IF NOT EXISTS merges
+(
+    model LowCardinality(String),
+    left  String,
+    right String,
+    rank  UInt32
+)
+ENGINE = MergeTree ORDER BY (model, left, right);
+
 -- Output projection (copied from vocab when the model ties embeddings).
 CREATE TABLE IF NOT EXISTS unembed
 (
@@ -73,15 +84,74 @@ CREATE TABLE IF NOT EXISTS router
 ENGINE = MergeTree ORDER BY (model, layer, expert)
 SETTINGS index_granularity = 32, index_granularity_bytes = 0;
 
--- llm_generate(model, prompt, max_tokens) generates up to max_tokens token ids for a prompt string,
--- greedily, and stops at the end-of-text token. The whole generation is the one recursive SELECT
--- below. queryLLM(model, question) applies the chat template, generates up to 32 tokens and returns
--- the text. llm_tokenize, llm_chat and llm_detokenize are executable UDFs (config/llm_functions.xml)
--- that call llama-server.
+-- The functions, all SQL user-defined functions: nothing runs outside ClickHouse.
+--   llm_tokenize(model, text)            text -> token ids: special tokens, the pre-tokenizer regex,
+--                                        then the BPE merges as a recursive SELECT
+--   llm_detokenize(model, tokens)        token ids -> text
+--   llm_apply_template(model, messages)  an OpenAI-style JSON message list -> the prompt
+--   llm_chat(model, question)            one user message -> the prompt
+--   llm_generate(model, prompt, n)       up to n token ids for a prompt, greedily, stopping at the
+--                                        end-of-text token: the whole generation is one recursive SELECT
+--   queryLLM(model, question)            the answer, up to 32 tokens
 --
--- These two statements are generated for Granite 3.1 1B-A400M by
+-- These statements are generated for Granite 3.1 1B-A400M by
 --   clickhouse-granite functions models/granite-3.1-1b-a400m-instruct-Q8_0.gguf
 -- and must not be edited by hand.
+
+CREATE OR REPLACE FUNCTION llm_tokenize AS (llm_model_, llm_text_) -> (
+WITH RECURSIVE
+'<\\|start_of_role\\|>|<jupyter_output>|<commit_before>|<issue_comment>|<jupyter_start>|<\\|end_of_role\\|>|<\\|end_of_text\\|>|<commit_after>|<empty_output>|<issue_closed>|<jupyter_code>|<jupyter_text>|<issue_start>|<\\|tool_call\\|>|<commit_msg>|<fim_middle>|<fim_prefix>|<fim_suffix>|<filename>|<gh_stars>|<reponame>|<fim_pad>' AS tk_special,
+'\'s|\'t|\'re|\'ve|\'m|\'ll|\'d| ?\\p{L}+| ?\\p{N}+| ?[^\x09\x0A\x0B\x0C\x0D \xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x81\xE2\x80\x82\xE2\x80\x83\xE2\x80\x84\xE2\x80\x85\xE2\x80\x86\xE2\x80\x87\xE2\x80\x88\xE2\x80\x89\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF\xE2\x81\x9F\xE3\x80\x80\\p{L}\\p{N}]+|[\x09\x0A\x0B\x0C\x0D \xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x81\xE2\x80\x82\xE2\x80\x83\xE2\x80\x84\xE2\x80\x85\xE2\x80\x86\xE2\x80\x87\xE2\x80\x88\xE2\x80\x89\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF\xE2\x81\x9F\xE3\x80\x80]+' AS tk_words,
+'^[\x09\x0A\x0B\x0C\x0D \xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x81\xE2\x80\x82\xE2\x80\x83\xE2\x80\x84\xE2\x80\x85\xE2\x80\x86\xE2\x80\x87\xE2\x80\x88\xE2\x80\x89\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF\xE2\x81\x9F\xE3\x80\x80]{2,}$' AS tk_long_ws,
+['\xC4\x80', '\xC4\x81', '\xC4\x82', '\xC4\x83', '\xC4\x84', '\xC4\x85', '\xC4\x86', '\xC4\x87', '\xC4\x88', '\xC4\x89', '\xC4\x8A', '\xC4\x8B', '\xC4\x8C', '\xC4\x8D', '\xC4\x8E', '\xC4\x8F', '\xC4\x90', '\xC4\x91', '\xC4\x92', '\xC4\x93', '\xC4\x94', '\xC4\x95', '\xC4\x96', '\xC4\x97', '\xC4\x98', '\xC4\x99', '\xC4\x9A', '\xC4\x9B', '\xC4\x9C', '\xC4\x9D', '\xC4\x9E', '\xC4\x9F', '\xC4\xA0', '!', '"', '#', '$', '%', '&', '\'', '(', ')', '*', '+', ',', '-', '.', '/', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ':', ';', '<', '=', '>', '?', '@', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '[', '\\', ']', '^', '_', '`', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '{', '|', '}', '~', '\xC4\xA1', '\xC4\xA2', '\xC4\xA3', '\xC4\xA4', '\xC4\xA5', '\xC4\xA6', '\xC4\xA7', '\xC4\xA8', '\xC4\xA9', '\xC4\xAA', '\xC4\xAB', '\xC4\xAC', '\xC4\xAD', '\xC4\xAE', '\xC4\xAF', '\xC4\xB0', '\xC4\xB1', '\xC4\xB2', '\xC4\xB3', '\xC4\xB4', '\xC4\xB5', '\xC4\xB6', '\xC4\xB7', '\xC4\xB8', '\xC4\xB9', '\xC4\xBA', '\xC4\xBB', '\xC4\xBC', '\xC4\xBD', '\xC4\xBE', '\xC4\xBF', '\xC5\x80', '\xC5\x81', '\xC5\x82', '\xC2\xA1', '\xC2\xA2', '\xC2\xA3', '\xC2\xA4', '\xC2\xA5', '\xC2\xA6', '\xC2\xA7', '\xC2\xA8', '\xC2\xA9', '\xC2\xAA', '\xC2\xAB', '\xC2\xAC', '\xC5\x83', '\xC2\xAE', '\xC2\xAF', '\xC2\xB0', '\xC2\xB1', '\xC2\xB2', '\xC2\xB3', '\xC2\xB4', '\xC2\xB5', '\xC2\xB6', '\xC2\xB7', '\xC2\xB8', '\xC2\xB9', '\xC2\xBA', '\xC2\xBB', '\xC2\xBC', '\xC2\xBD', '\xC2\xBE', '\xC2\xBF', '\xC3\x80', '\xC3\x81', '\xC3\x82', '\xC3\x83', '\xC3\x84', '\xC3\x85', '\xC3\x86', '\xC3\x87', '\xC3\x88', '\xC3\x89', '\xC3\x8A', '\xC3\x8B', '\xC3\x8C', '\xC3\x8D', '\xC3\x8E', '\xC3\x8F', '\xC3\x90', '\xC3\x91', '\xC3\x92', '\xC3\x93', '\xC3\x94', '\xC3\x95', '\xC3\x96', '\xC3\x97', '\xC3\x98', '\xC3\x99', '\xC3\x9A', '\xC3\x9B', '\xC3\x9C', '\xC3\x9D', '\xC3\x9E', '\xC3\x9F', '\xC3\xA0', '\xC3\xA1', '\xC3\xA2', '\xC3\xA3', '\xC3\xA4', '\xC3\xA5', '\xC3\xA6', '\xC3\xA7', '\xC3\xA8', '\xC3\xA9', '\xC3\xAA', '\xC3\xAB', '\xC3\xAC', '\xC3\xAD', '\xC3\xAE', '\xC3\xAF', '\xC3\xB0', '\xC3\xB1', '\xC3\xB2', '\xC3\xB3', '\xC3\xB4', '\xC3\xB5', '\xC3\xB6', '\xC3\xB7', '\xC3\xB8', '\xC3\xB9', '\xC3\xBA', '\xC3\xBB', '\xC3\xBC', '\xC3\xBD', '\xC3\xBE', '\xC3\xBF'] AS tk_bytes,
+'\\p{N}' AS tk_digits,
+tk_words AS
+(
+    SELECT toUInt32(k) AS w, ws[k] AS word FROM (SELECT arrayFlatten(arrayMap(p_ -> if(p_.2 = 1, [p_], arrayMap(w_ -> (w_, toUInt8(0)), arrayFlatten(arrayMap(q_ -> if(q_.2 = 1, [q_.1], arrayMap(a_ -> arrayFlatten(arrayMap(i -> if(i < length(a_) AND (match(a_[i], tk_long_ws)), [substringUTF8(a_[i], 1, lengthUTF8(a_[i]) - 1)], if(i > 1 AND (match(a_[i - 1], tk_long_ws)), extractAll(substringUTF8(a_[i - 1], lengthUTF8(a_[i - 1]), 1) || a_[i], tk_words), [a_[i]])), arrayEnumerate(a_))), [extractAll(q_.1, tk_words)])[1]), arrayMap(md_ -> arrayMap(partsd_ -> arrayFilter(xd_ -> xd_.1 != '', arrayFlatten(arrayMap(id_ -> if(id_ <= length(md_), [(partsd_[id_], toUInt8(0)), (md_[id_], toUInt8(1))], [(partsd_[id_], toUInt8(0))]), arrayEnumerate(partsd_)))), [splitByRegexp(tk_digits, p_.1)])[1], [extractAll(p_.1, tk_digits)])[1])))), arrayMap(ms_ -> arrayMap(partss_ -> arrayFilter(xs_ -> xs_.1 != '', arrayFlatten(arrayMap(is_ -> if(is_ <= length(ms_), [(partss_[is_], toUInt8(0)), (ms_[is_], toUInt8(1))], [(partss_[is_], toUInt8(0))]), arrayEnumerate(partss_)))), [splitByRegexp(tk_special, [llm_text_][throwIf(llm_model_ != 'granite', 'installed for model ' || 'granite') + 1])])[1], [extractAll([llm_text_][throwIf(llm_model_ != 'granite', 'installed for model ' || 'granite') + 1], tk_special)])[1])) AS ws) ARRAY JOIN arrayEnumerate(ws) AS k
+),
+-- a special token is one symbol; any other word starts as one symbol per byte
+tk_bpe AS
+(
+    SELECT w, if(word.2 = 1, [word.1], arrayMap(i -> tk_bytes[reinterpretAsUInt8(substring(word.1, i, 1)) + 1], range(1, length(word.1) + 1))) AS syms,
+           toUInt8(word.2 = 1 OR length(syms) < 2) AS done
+    FROM tk_words
+    UNION ALL
+    -- merge the pair with the lowest rank (the leftmost of equal ones); a word with none is done
+    SELECT w, if(p > 0, arrayConcat(arraySlice(syms0, 1, p - 1), [syms0[p] || syms0[p + 1]], arraySlice(syms0, p + 2)), syms0) AS syms,
+           toUInt8(p = 0 OR length(syms) < 2) AS done
+    FROM
+    (
+        SELECT pr.w AS w, any(pr.syms) AS syms0,
+               if(max(mg.rank) = 0, 0, argMin(pr.k, (if(mg.rank = 0, 4294967295, mg.rank), pr.k))) AS p
+        FROM
+        (
+            SELECT b.w AS w, b.syms AS syms, k, b.syms[k] AS l, b.syms[k + 1] AS r
+            FROM tk_bpe AS b ARRAY JOIN arrayEnumerate(arrayPopBack(b.syms)) AS k
+            WHERE b.done = 0
+        ) AS pr
+        LEFT JOIN (SELECT left, right, rank FROM merges WHERE model = 'granite') AS mg ON mg.left = pr.l AND mg.right = pr.r
+        GROUP BY pr.w
+    )
+)
+SELECT arrayMap(x -> x.2, arraySort(groupArray(((b.w, s), v.token_id))))
+FROM (SELECT w, s, syms[s] AS sym FROM tk_bpe ARRAY JOIN arrayEnumerate(syms) AS s WHERE done = 1) AS b
+INNER JOIN (SELECT token_id, text FROM vocab WHERE model = 'granite') AS v ON v.text = b.sym
+);
+
+CREATE OR REPLACE FUNCTION llm_detokenize AS (llm_model_, llm_tokens_) -> (
+WITH '<\\|start_of_role\\|>|<jupyter_output>|<commit_before>|<issue_comment>|<jupyter_start>|<\\|end_of_role\\|>|<\\|end_of_text\\|>|<commit_after>|<empty_output>|<issue_closed>|<jupyter_code>|<jupyter_text>|<issue_start>|<\\|tool_call\\|>|<commit_msg>|<fim_middle>|<fim_prefix>|<fim_suffix>|<filename>|<gh_stars>|<reponame>|<fim_pad>' AS tk_special,
+'\'s|\'t|\'re|\'ve|\'m|\'ll|\'d| ?\\p{L}+| ?\\p{N}+| ?[^\x09\x0A\x0B\x0C\x0D \xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x81\xE2\x80\x82\xE2\x80\x83\xE2\x80\x84\xE2\x80\x85\xE2\x80\x86\xE2\x80\x87\xE2\x80\x88\xE2\x80\x89\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF\xE2\x81\x9F\xE3\x80\x80\\p{L}\\p{N}]+|[\x09\x0A\x0B\x0C\x0D \xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x81\xE2\x80\x82\xE2\x80\x83\xE2\x80\x84\xE2\x80\x85\xE2\x80\x86\xE2\x80\x87\xE2\x80\x88\xE2\x80\x89\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF\xE2\x81\x9F\xE3\x80\x80]+' AS tk_words,
+'^[\x09\x0A\x0B\x0C\x0D \xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x81\xE2\x80\x82\xE2\x80\x83\xE2\x80\x84\xE2\x80\x85\xE2\x80\x86\xE2\x80\x87\xE2\x80\x88\xE2\x80\x89\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF\xE2\x81\x9F\xE3\x80\x80]{2,}$' AS tk_long_ws,
+['\xC4\x80', '\xC4\x81', '\xC4\x82', '\xC4\x83', '\xC4\x84', '\xC4\x85', '\xC4\x86', '\xC4\x87', '\xC4\x88', '\xC4\x89', '\xC4\x8A', '\xC4\x8B', '\xC4\x8C', '\xC4\x8D', '\xC4\x8E', '\xC4\x8F', '\xC4\x90', '\xC4\x91', '\xC4\x92', '\xC4\x93', '\xC4\x94', '\xC4\x95', '\xC4\x96', '\xC4\x97', '\xC4\x98', '\xC4\x99', '\xC4\x9A', '\xC4\x9B', '\xC4\x9C', '\xC4\x9D', '\xC4\x9E', '\xC4\x9F', '\xC4\xA0', '!', '"', '#', '$', '%', '&', '\'', '(', ')', '*', '+', ',', '-', '.', '/', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ':', ';', '<', '=', '>', '?', '@', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '[', '\\', ']', '^', '_', '`', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '{', '|', '}', '~', '\xC4\xA1', '\xC4\xA2', '\xC4\xA3', '\xC4\xA4', '\xC4\xA5', '\xC4\xA6', '\xC4\xA7', '\xC4\xA8', '\xC4\xA9', '\xC4\xAA', '\xC4\xAB', '\xC4\xAC', '\xC4\xAD', '\xC4\xAE', '\xC4\xAF', '\xC4\xB0', '\xC4\xB1', '\xC4\xB2', '\xC4\xB3', '\xC4\xB4', '\xC4\xB5', '\xC4\xB6', '\xC4\xB7', '\xC4\xB8', '\xC4\xB9', '\xC4\xBA', '\xC4\xBB', '\xC4\xBC', '\xC4\xBD', '\xC4\xBE', '\xC4\xBF', '\xC5\x80', '\xC5\x81', '\xC5\x82', '\xC2\xA1', '\xC2\xA2', '\xC2\xA3', '\xC2\xA4', '\xC2\xA5', '\xC2\xA6', '\xC2\xA7', '\xC2\xA8', '\xC2\xA9', '\xC2\xAA', '\xC2\xAB', '\xC2\xAC', '\xC5\x83', '\xC2\xAE', '\xC2\xAF', '\xC2\xB0', '\xC2\xB1', '\xC2\xB2', '\xC2\xB3', '\xC2\xB4', '\xC2\xB5', '\xC2\xB6', '\xC2\xB7', '\xC2\xB8', '\xC2\xB9', '\xC2\xBA', '\xC2\xBB', '\xC2\xBC', '\xC2\xBD', '\xC2\xBE', '\xC2\xBF', '\xC3\x80', '\xC3\x81', '\xC3\x82', '\xC3\x83', '\xC3\x84', '\xC3\x85', '\xC3\x86', '\xC3\x87', '\xC3\x88', '\xC3\x89', '\xC3\x8A', '\xC3\x8B', '\xC3\x8C', '\xC3\x8D', '\xC3\x8E', '\xC3\x8F', '\xC3\x90', '\xC3\x91', '\xC3\x92', '\xC3\x93', '\xC3\x94', '\xC3\x95', '\xC3\x96', '\xC3\x97', '\xC3\x98', '\xC3\x99', '\xC3\x9A', '\xC3\x9B', '\xC3\x9C', '\xC3\x9D', '\xC3\x9E', '\xC3\x9F', '\xC3\xA0', '\xC3\xA1', '\xC3\xA2', '\xC3\xA3', '\xC3\xA4', '\xC3\xA5', '\xC3\xA6', '\xC3\xA7', '\xC3\xA8', '\xC3\xA9', '\xC3\xAA', '\xC3\xAB', '\xC3\xAC', '\xC3\xAD', '\xC3\xAE', '\xC3\xAF', '\xC3\xB0', '\xC3\xB1', '\xC3\xB2', '\xC3\xB3', '\xC3\xB4', '\xC3\xB5', '\xC3\xB6', '\xC3\xB7', '\xC3\xB8', '\xC3\xB9', '\xC3\xBA', '\xC3\xBB', '\xC3\xBC', '\xC3\xBD', '\xC3\xBE', '\xC3\xBF'] AS tk_bytes,
+'\\p{N}' AS tk_digits
+SELECT arrayStringConcat(arrayMap(x -> x.2, arraySort(groupArray((t.i, if(v.token_type IN (3, 4), v.text, arrayStringConcat(arrayMap(c -> char(indexOf(tk_bytes, c) - 1), extractAll(v.text, '(?s).')))))))))
+FROM (SELECT i, toks_[i] AS id FROM (SELECT [llm_tokens_][throwIf(llm_model_ != 'granite', 'installed for model ' || 'granite') + 1] AS toks_) ARRAY JOIN arrayEnumerate(toks_) AS i) AS t
+INNER JOIN (SELECT token_id, text, token_type FROM vocab WHERE model = 'granite') AS v ON v.token_id = t.id
+);
+
+CREATE OR REPLACE FUNCTION llm_apply_template AS (llm_model_, llm_messages_) -> arrayMap(msgs_ -> if(length(msgs_) > 0 AND msgs_[-1].1 = 'assistant', arrayMap(msgs_ -> '<|start_of_role|>' || 'system' || '<|end_of_role|>' || if((length(msgs_) > 0 AND msgs_[1].1 = 'system'), msgs_[1].2, 'Knowledge Cutoff Date: April 2024. You are Granite, developed by IBM. You are a helpful AI assistant.') || '<|end_of_text|> ' || arrayStringConcat(arrayMap(m_ -> '<|start_of_role|>' || m_.1 || '<|end_of_role|>' || m_.2 || '<|end_of_text|> ', arraySlice(msgs_, if((length(msgs_) > 0 AND msgs_[1].1 = 'system'), 2, 1)))) || '<|start_of_role|>assistant<|end_of_role|>', [arrayPopBack(msgs_)])[1] || msgs_[-1].2, '<|start_of_role|>' || 'system' || '<|end_of_role|>' || if((length(msgs_) > 0 AND msgs_[1].1 = 'system'), msgs_[1].2, 'Knowledge Cutoff Date: April 2024. You are Granite, developed by IBM. You are a helpful AI assistant.') || '<|end_of_text|> ' || arrayStringConcat(arrayMap(m_ -> '<|start_of_role|>' || m_.1 || '<|end_of_role|>' || m_.2 || '<|end_of_text|> ', arraySlice(msgs_, if((length(msgs_) > 0 AND msgs_[1].1 = 'system'), 2, 1)))) || '<|start_of_role|>assistant<|end_of_role|>'), [JSONExtract([llm_messages_][throwIf(llm_model_ != 'granite', 'installed for model ' || 'granite') + 1], 'Array(Tuple(role String, content String))')])[1];
+
+CREATE OR REPLACE FUNCTION llm_chat AS (llm_model_, llm_question_) -> arrayMap(msgs_ -> if(length(msgs_) > 0 AND msgs_[-1].1 = 'assistant', arrayMap(msgs_ -> '<|start_of_role|>' || 'system' || '<|end_of_role|>' || if((length(msgs_) > 0 AND msgs_[1].1 = 'system'), msgs_[1].2, 'Knowledge Cutoff Date: April 2024. You are Granite, developed by IBM. You are a helpful AI assistant.') || '<|end_of_text|> ' || arrayStringConcat(arrayMap(m_ -> '<|start_of_role|>' || m_.1 || '<|end_of_role|>' || m_.2 || '<|end_of_text|> ', arraySlice(msgs_, if((length(msgs_) > 0 AND msgs_[1].1 = 'system'), 2, 1)))) || '<|start_of_role|>assistant<|end_of_role|>', [arrayPopBack(msgs_)])[1] || msgs_[-1].2, '<|start_of_role|>' || 'system' || '<|end_of_role|>' || if((length(msgs_) > 0 AND msgs_[1].1 = 'system'), msgs_[1].2, 'Knowledge Cutoff Date: April 2024. You are Granite, developed by IBM. You are a helpful AI assistant.') || '<|end_of_text|> ' || arrayStringConcat(arrayMap(m_ -> '<|start_of_role|>' || m_.1 || '<|end_of_role|>' || m_.2 || '<|end_of_text|> ', arraySlice(msgs_, if((length(msgs_) > 0 AND msgs_[1].1 = 'system'), 2, 1)))) || '<|start_of_role|>assistant<|end_of_role|>'), [[tuple('user', [llm_question_][throwIf(llm_model_ != 'granite', 'installed for model ' || 'granite') + 1])]])[1];
 
 CREATE OR REPLACE FUNCTION llm_generate AS (llm_model_, llm_prompt_, llm_max_tokens_) -> (
 WITH RECURSIVE r AS

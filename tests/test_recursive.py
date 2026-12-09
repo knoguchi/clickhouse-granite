@@ -15,12 +15,12 @@ from clickhouse_granite.sql import RecursiveSQL
 
 pytestmark = pytest.mark.skipif(shutil.which("clickhouse") is None, reason="clickhouse not installed")
 
-PROMPT, N_NEW = [1, 4, 2, 9], 3
+PROMPT, N_NEW = [146, 28, 93, 114], 3
 
 
 @pytest.fixture
-def loaded(tiny_moe, tmp_path):
-    path, _ = tiny_moe
+def loaded(tiny_any, tmp_path):
+    path = tiny_any
     return make_db(path, tmp_path / "db", "m"), Model(GGUFModel(path))
 
 

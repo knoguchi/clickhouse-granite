@@ -13,7 +13,9 @@
     least(if(req_max_1 &gt; 0, req_max_1, if(req_max_2 &gt; 0, req_max_2, 256)), 256) AS req_max,
     if(throwIf(JSONExtractBool({_request_body:String}, 'stream'), 'stream is not supported: the answer is one SELECT') = 0,
        JSONExtractRaw({_request_body:String}, 'messages'), '') AS req_messages,
-    llm_apply_template(req_model, req_messages) AS req_prompt
+    llm_apply_template(req_model, req_messages) AS req_prompt,
+    llm_generate(req_model, req_prompt, req_max) AS toks,
+    length(llm_tokenize(req_model, req_prompt)) AS n_prompt
 SELECT concat(
     '{"id":"chatcmpl-', replaceAll(toString(generateUUIDv4()), '-', ''),
     '","object":"chat.completion","created":', toString(toUnixTimestamp(now())),
@@ -23,10 +25,6 @@ SELECT concat(
     '"}],"usage":{"prompt_tokens":', toString(n_prompt),
     ',"completion_tokens":', toString(length(toks)),
     ',"total_tokens":', toString(n_prompt + length(toks)), '}}')
-FROM
-(
-    SELECT llm_generate(req_model, req_prompt, req_max) AS toks, length(llm_tokenize(req_model, req_prompt)) AS n_prompt
-)
 FORMAT RawBLOB</query>
         <content_type>application/json; charset=utf-8</content_type>
       </handler>

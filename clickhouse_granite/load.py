@@ -48,7 +48,9 @@ def run_clickhouse(
     deadline = time.monotonic() + lock_wait
     try:
         while True:
-            res = subprocess.run(cmd, capture_output=True, text=True)
+            # no stdin: clickhouse-local reads a non-terminal stdin as data, and a SELECT without
+            # FROM then returns one row per line of it
+            res = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
             if res.returncode == 0:
                 return res.stdout
             if "Cannot lock file" in res.stderr and time.monotonic() < deadline:
@@ -69,6 +71,18 @@ def _vec_array(mat):
     n_rows, dim = mat.shape
     offsets = pa.array(np.arange(0, (n_rows + 1) * dim, dim, dtype=np.int64))
     return pa.LargeListArray.from_arrays(offsets, pa.array(mat.reshape(-1)))
+
+
+def _vec_arrays(mats):
+    """``_vec_array`` of several matrices one after another; their widths may differ
+    (Qwen3's attn_output reads n_head * head_dim, wider than the model)."""
+    import numpy as np
+    import pyarrow as pa
+
+    mats = [np.ascontiguousarray(m, dtype=np.float32) for m in mats]
+    lengths = np.concatenate([np.full(len(m), m.shape[1], np.int64) for m in mats])
+    offsets = pa.array(np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64))
+    return pa.LargeListArray.from_arrays(offsets, pa.array(np.concatenate([m.reshape(-1) for m in mats])))
 
 
 
@@ -153,7 +167,7 @@ def load_attention(gguf_path: str | Path, db_path: str | Path, model: str, log=p
                         "layer": pa.array(np.full(n, layer, np.int32)),
                         "expert": pa.array(np.zeros(n, np.uint16)),
                         "row_id": pa.array(np.concatenate(cols["row_id"])),
-                        "vec": _vec_array(np.concatenate(mats)),
+                        "vec": _vec_arrays(mats),
                     }
                 ),
                 path,
@@ -220,10 +234,45 @@ def load_embeddings(gguf_path: str | Path, db_path: str | Path, model: str, log=
     log(f"  embeddings: {n} tokens, output {'output.weight' if g.has_tensor('output.weight') else 'tied'}")
 
 
+def load_merges(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
+    """Load the tokenizer's BPE merges ("left right", in rank order) into ``merges``."""
+    import tempfile
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from .reader import GGUFModel
+
+    g = GGUFModel(gguf_path)
+    pairs = [s.split(" ", 1) for s in g.field_value("tokenizer.ggml.merges") or []]
+    m = _quote(model)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "merges.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "model": [model] * len(pairs),
+                    "left": [p[0] for p in pairs],
+                    "right": [p[1] for p in pairs],
+                    "rank": pa.array(np.arange(1, len(pairs) + 1, dtype=np.uint32)),
+                }
+            ),
+            path,
+        )
+        run_clickhouse(
+            db_path,
+            f"ALTER TABLE merges DELETE WHERE model = {m} SETTINGS mutations_sync = 1;"
+            + f"\nINSERT INTO merges SELECT * FROM file({_quote(str(path))}, Parquet);",
+        )
+    log(f"  merges: {len(pairs)}")
+
+
 def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
     """Load everything inference needs straight from the GGUF, one layer at a time.
 
-    Writes ``ffn_neurons`` (gate, up, value per neuron; experts included), ``router``, then ``vectors``, the attention ``weights``, ``vocab`` and ``unembed``.
+    Writes ``ffn_neurons`` (gate, up, value per neuron; experts included, a dense FFN as expert 0),
+    ``router`` (MoE only), then ``vectors``, the attention ``weights``, ``vocab`` and ``unembed``.
     """
     import tempfile
 
@@ -247,7 +296,11 @@ def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print)
     with tempfile.TemporaryDirectory() as tmp:
         for layer in layers:
             p = f"blk.{layer}."
-            G, U, D = (g.dequantized(p + f"ffn_{n}_exps.weight") for n in ("gate", "up", "down"))
+            moe = g.has_tensor(p + "ffn_gate_inp.weight")
+            if moe:
+                G, U, D = (g.dequantized(p + f"ffn_{n}_exps.weight") for n in ("gate", "up", "down"))
+            else:  # a dense FFN is one expert, expert 0
+                G, U, D = (g.dequantized(p + f"ffn_{n}.weight")[None] for n in ("gate", "up", "down"))
             n_exp, n_ff, _ = G.shape
             path = Path(tmp) / "neurons.parquet"
             pq.write_table(
@@ -266,6 +319,10 @@ def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print)
                 path,
             )
             sql = f"INSERT INTO ffn_neurons SELECT * FROM file({_quote(str(path))}, Parquet);"
+            if not moe:
+                run_clickhouse(db, sql)
+                log(f"  layer {layer}: dense, {n_ff} neurons")
+                continue
             R = g.dequantized(p + "ffn_gate_inp.weight")
             rpath = Path(tmp) / "router.parquet"
             pq.write_table(
@@ -292,3 +349,4 @@ def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print)
     load_vectors(gguf_path, db_path, model, log=log)
     load_attention(gguf_path, db_path, model, log=log)
     load_embeddings(gguf_path, db_path, model, log=log)
+    load_merges(gguf_path, db_path, model, log=log)
