@@ -98,18 +98,18 @@ clickhouse local --path data/granite --format TSVRaw --query "SELECT queryLLM('g
 
 ## Other models
 
-The loader also takes Qwen3 (`qwen3`) and Qwen3 MoE (`qwen3moe`) GGUF files.
+The loader also takes GGUF files of the Qwen3 architectures, dense (`qwen3`) and MoE (`qwen3moe`).
 The functions are the same for every model: they read the model's hyperparameters, tokenizer and chat template from the `models` table, so one database holds several models and the first argument picks one.
 For Qwen3 0.6B, download `Qwen3-0.6B-Q8_0.gguf` from [Qwen/Qwen3-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF) into `models/` and load it next to Granite.
 
 ```bash
-uv run clickhouse-granite load models/Qwen3-0.6B-Q8_0.gguf --db data/granite --model qwen3
-clickhouse local --path data/granite --format Vertical --query "SELECT queryLLM('granite', 'What is the capital of Japan?') AS granite, queryLLM('qwen3', 'What is the capital of Japan?') AS qwen3"
+uv run clickhouse-granite load models/Qwen3-0.6B-Q8_0.gguf --db data/granite --model qwen3-0.6b
+clickhouse local --path data/granite --format Vertical --query "SELECT queryLLM('granite', 'What is the capital of Japan?') AS granite, queryLLM('qwen3-0.6b', 'What is the capital of Japan?') AS qwen3_0_6b"
 ```
 
 ```
-granite: The capital of Japan is Tokyo. It's the largest city in Japan and has been the country's capital since 1868. Tok
-qwen3:   The capital of Japan is **Osaka City**.
+granite:    The capital of Japan is Tokyo. It's the largest city in Japan and has been the country's capital since 1868. Tok
+qwen3_0_6b: The capital of Japan is **Osaka City**.
 ```
 
 That is Qwen3 0.6B's own greedy answer: llama.cpp gives the same tokens.
