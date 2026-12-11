@@ -105,14 +105,15 @@ OUT = "o_kind, o_layer, o_t, o_pos, o_token, o_x, o_v, o_lim"
 
 
 class RecursiveSQL:
-    def __init__(self, model: str, stop: list[int] | None = None):
+    def __init__(self, model: str, stop: list[int] | None = None, *, layer_limit: str = "g_n_layer"):
         """``model``: the model's name as an SQL expression (a literal, or a function parameter).
         ``stop``: token ids after which no further token is generated; by default the model's own."""
         self.m = model
         self.stop = "g_stop" if stop is None else "CAST([" + ", ".join(str(int(s)) for s in stop) + "] AS Array(UInt32))"
         # the current layer, for the weight tables' primary key (an IN subquery: a scalar
         # subquery on r reads as NULL inside the recursion)
-        self.L = "(SELECT layer FROM r WHERE kind = 'x' AND layer < g_n_layer)"
+        self.layer_limit = layer_limit
+        self.L = f"(SELECT layer FROM r WHERE kind = 'x' AND layer < {self.layer_limit})"
 
     def hyper(self) -> str:
         # assumeNotNull: a scalar subquery is Nullable, and Nullable would spread through every array
@@ -195,7 +196,7 @@ WHERE c.kind = 'kv'"""
             f"[arrayMap(mx -> arrayMap(s0 -> exp(s0 - mx), sc), [arrayMax(sc)])[1]])[1], [{scores}])[1], range(g_n_head)))"
         )
 
-    def _layer_branch(self) -> str:
+    def _layer_branch(self, kv_kind: str = "kv") -> str:
         """One layer on the 'x' rows, as a chain in which every CTE is read exactly once.
 
         A CTE is expanded at each reference, and the recursive step is planned again on every
@@ -220,7 +221,7 @@ WHERE c.kind = 'kv'"""
                 "h1",
                 f"SELECT {carry}, s.x AS x, {rms_norm('s.x', 'nw.vec')} AS h "
                 f"FROM r AS s CROSS JOIN {self.vector_rel('attn_norm', L)} AS nw "
-                f"WHERE s.kind = 'x' AND s.layer < g_n_layer",
+                f"WHERE s.kind = 'x' AND s.layer < {self.layer_limit}",
             ),
             (
                 "qkv",
@@ -305,10 +306,10 @@ GROUP BY t""",
         x2 = residual_add("f.x", "f.out")
         return (
             with_sql(ctes)
-            + f"""SELECT kd AS o_kind, if(kd = 'kv', layer, layer + 1) AS o_layer, t AS o_t, pos AS o_pos, 0 AS o_token,
-       if(kd = 'kv', k, x2) AS o_x, if(kd = 'kv', v, {EMPTY}) AS o_v, lim AS o_lim
+            + f"""SELECT kd AS o_kind, if(kd = '{kv_kind}', layer, layer + 1) AS o_layer, t AS o_t, pos AS o_pos, 0 AS o_token,
+       if(kd = '{kv_kind}', k, x2) AS o_x, if(kd = '{kv_kind}', v, {EMPTY}) AS o_v, lim AS o_lim
 FROM (SELECT f.t AS t, f.pos AS pos, f.layer AS layer, f.lim AS lim, f.k AS k, f.v AS v, {x2} AS x2 FROM ff AS f)
-ARRAY JOIN ['kv', 'x'] AS kd"""
+ARRAY JOIN ['{kv_kind}', 'x'] AS kd"""
         )
 
     def _head_branch(self) -> str:
@@ -352,7 +353,10 @@ ARRAY JOIN if(g.more, ['tok', 'x'], ['tok']) AS kd"""
         )
 
     def step(self) -> str:
-        parts = [self._carry(), self._layer_branch(), self._head_branch()]
+        return self._state_union([self._carry(), self._layer_branch(), self._head_branch()])
+
+    @staticmethod
+    def _state_union(parts: list[str]) -> str:
         union = "\n    UNION ALL\n".join(f"    SELECT {OUT} FROM\n    (\n{p}\n    )" for p in parts)
         return f"""SELECT o_kind AS kind, toInt32(o_layer) AS layer, toUInt32(o_t) AS t, toUInt32(o_pos) AS pos,
        toUInt32(o_token) AS token, o_x AS x, o_v AS v, toUInt32(o_lim) AS lim

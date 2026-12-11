@@ -146,14 +146,14 @@ def tiny_moe(tmp_path):
 QWEN = dict(n_embd=16, n_head=4, n_head_kv=2, head_dim=8, n_ff=32, n_layer=2, n_expert=4, n_expert_used=2)
 
 
-def qwen_arrays(moe: bool, seed: int = 4) -> dict[str, np.ndarray]:
+def qwen_arrays(moe: bool, seed: int = 4, *, n_layer: int = QWEN["n_layer"]) -> dict[str, np.ndarray]:
     """Qwen3: head_dim * n_head (32) is wider than the model (16), QK-norm, tied embeddings."""
     rng = np.random.default_rng(seed)
     f = lambda *s: (0.3 * rng.standard_normal(s)).astype(np.float32)  # noqa: E731
     D, F, E, hd = QWEN["n_embd"], QWEN["n_ff"], QWEN["n_expert"], QWEN["head_dim"]
     q, kv = hd * QWEN["n_head"], hd * QWEN["n_head_kv"]
     arrays = {"token_embd.weight": f(QWEN_VOCAB, D), "output_norm.weight": 1 + f(D)}
-    for i in range(QWEN["n_layer"]):
+    for i in range(n_layer):
         p = f"blk.{i}."
         arrays |= {
             p + "attn_norm.weight": 1 + f(D),
@@ -177,10 +177,10 @@ def qwen_arrays(moe: bool, seed: int = 4) -> dict[str, np.ndarray]:
     return arrays
 
 
-def write_qwen_gguf(path, moe: bool) -> dict[str, np.ndarray]:
-    arrays = qwen_arrays(moe)
+def write_qwen_gguf(path, moe: bool, *, n_layer: int = QWEN["n_layer"]) -> dict[str, np.ndarray]:
+    arrays = qwen_arrays(moe, n_layer=n_layer)
     w = GGUFWriter(str(path), "qwen3moe" if moe else "qwen3")
-    w.add_block_count(QWEN["n_layer"])
+    w.add_block_count(n_layer)
     w.add_context_length(128)
     w.add_embedding_length(QWEN["n_embd"])
     w.add_head_count(QWEN["n_head"])

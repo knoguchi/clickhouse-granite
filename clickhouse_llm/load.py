@@ -14,6 +14,18 @@ from pathlib import Path
 from .sql import _quote
 
 
+STAGE_TABLE_SQL = """CREATE TABLE IF NOT EXISTS llm_pipeline_stages
+(
+    model String,
+    layer_start UInt32,
+    layer_end UInt32,
+    n_layer UInt32,
+    hidden_size UInt32,
+    checkpoint String
+)
+ENGINE = MergeTree PARTITION BY model ORDER BY model;"""
+
+
 def clickhouse_binary() -> str:
     exe = shutil.which("clickhouse")
     if exe is None:
@@ -86,7 +98,9 @@ def _vec_arrays(mats):
 
 
 
-def load_vectors(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
+def load_vectors(
+    gguf_path: str | Path, db_path: str | Path, model: str, log=print, *, layers: range | None = None, output: bool = True,
+) -> None:
     """Load every 1-D tensor (norm weights, biases) of a GGUF into ``vectors``."""
     import tempfile
 
@@ -97,7 +111,12 @@ def load_vectors(gguf_path: str | Path, db_path: str | Path, model: str, log=pri
     from .reader import GGUFModel
 
     g = GGUFModel(gguf_path)
-    infos =[i for i in g.tensor_infos() if len(i.shape) == 1]
+    infos = [
+        i for i in g.tensor_infos()
+        if len(i.shape) == 1 and (
+            layers is None or i.layer in layers or (i.kind == "output_norm" and output)
+        )
+    ]
     db = Path(db_path)
     db.mkdir(parents=True, exist_ok=True)
     m = _quote(model)
@@ -128,7 +147,9 @@ def load_vectors(gguf_path: str | Path, db_path: str | Path, model: str, log=pri
 ATTENTION_KINDS = ("attn_q", "attn_k", "attn_v", "attn_output")
 
 
-def load_attention(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
+def load_attention(
+    gguf_path: str | Path, db_path: str | Path, model: str, log=print, *, layers: range | None = None,
+) -> None:
     """Load the attention projections (attn_q/k/v/output) into ``weights``, one row per output dim."""
     import tempfile
 
@@ -146,7 +167,7 @@ def load_attention(gguf_path: str | Path, db_path: str | Path, model: str, log=p
         db,
         f"ALTER TABLE weights DROP PARTITION {m};",
     )
-    infos = [i for i in g.tensor_infos() if i.kind in ATTENTION_KINDS]
+    infos = [i for i in g.tensor_infos() if i.kind in ATTENTION_KINDS and (layers is None or i.layer in layers)]
     with tempfile.TemporaryDirectory() as tmp:
         for layer in sorted({i.layer for i in infos}):
             cols = {"model": [], "tensor": [], "layer": [], "row_id": [], "vec": []}
@@ -175,7 +196,10 @@ def load_attention(gguf_path: str | Path, db_path: str | Path, model: str, log=p
     log(f"  attention: {len(infos)} projections in {len({i.layer for i in infos})} layers")
 
 
-def load_embeddings(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
+def load_embeddings(
+    gguf_path: str | Path, db_path: str | Path, model: str, log=print, *,
+    embeddings: bool = True, output: bool = True,
+) -> None:
     """Load the input embedding into ``vocab`` and the output projection into ``unembed``
     (a copy of the embedding when the model ties them)."""
     import tempfile
@@ -190,32 +214,34 @@ def load_embeddings(gguf_path: str | Path, db_path: str | Path, model: str, log=
     db = Path(db_path)
     db.mkdir(parents=True, exist_ok=True)
     m = _quote(model)
-    E = g.dequantized("token_embd.weight")
-    n = len(E)
-    texts = list(g.tokens()) or [str(i) for i in range(n)]
-    types = list(g.token_types()) or [1] * n
+    tied = not g.has_tensor("output.weight")
     with tempfile.TemporaryDirectory() as tmp:
-        vpath = Path(tmp) / "vocab.parquet"
-        pq.write_table(
-            pa.table(
-                {
-                    "model": [model] * n,
-                    "token_id": pa.array(np.arange(n, dtype=np.uint32)),
-                    "text": texts[:n],
-                    "token_type": pa.array(np.asarray(types[:n], np.uint8)),
-                    "vec": _vec_array(E),
-                }
-            ),
-            vpath,
-        )
-        sql = (
-            f"ALTER TABLE vocab DROP PARTITION {m};"
-            + f"\nALTER TABLE unembed DROP PARTITION {m};"
-            + f"\nINSERT INTO vocab SELECT * FROM file({_quote(str(vpath))}, Parquet);"
-        )
-        if g.has_tensor("output.weight"):
+        sql = f"ALTER TABLE vocab DROP PARTITION {m};\nALTER TABLE unembed DROP PARTITION {m};"
+        if embeddings:
+            E = g.dequantized("token_embd.weight")
+            n = len(E)
+            texts = list(g.tokens()) or [str(i) for i in range(n)]
+            types = list(g.token_types()) or [1] * n
+            vpath = Path(tmp) / "vocab.parquet"
+            pq.write_table(
+                pa.table(
+                    {
+                        "model": [model] * n,
+                        "token_id": pa.array(np.arange(n, dtype=np.uint32)),
+                        "text": texts[:n],
+                        "token_type": pa.array(np.asarray(types[:n], np.uint8)),
+                        "vec": _vec_array(E),
+                    }
+                ),
+                vpath,
+            )
+            sql += f"\nINSERT INTO vocab SELECT * FROM file({_quote(str(vpath))}, Parquet);"
+            del E
+        if output and tied and embeddings:
+            sql += f"\nINSERT INTO unembed SELECT model, token_id, vec FROM vocab WHERE model = {m};"
+        elif output:
+            U = g.dequantized("token_embd.weight" if tied else "output.weight")
             upath = Path(tmp) / "unembed.parquet"
-            U = g.dequantized("output.weight")
             pq.write_table(
                 pa.table(
                     {
@@ -227,10 +253,11 @@ def load_embeddings(gguf_path: str | Path, db_path: str | Path, model: str, log=
                 upath,
             )
             sql += f"\nINSERT INTO unembed SELECT * FROM file({_quote(str(upath))}, Parquet);"
-        else:
-            sql += f"\nINSERT INTO unembed SELECT model, token_id, vec FROM vocab WHERE model = {m};"
         run_clickhouse(db, sql)
-    log(f"  embeddings: {n} tokens, output {'output.weight' if g.has_tensor('output.weight') else 'tied'}")
+    if embeddings:
+        log(f"  embeddings: {n} tokens")
+    if output:
+        log(f"  output projection: {'tied' if tied else 'output.weight'}")
 
 
 def load_merges(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
@@ -317,7 +344,9 @@ def load_model_row(gguf_path: str | Path, db_path: str | Path, model: str, log=p
     log(f"  models: {model}")
 
 
-def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print) -> None:
+def load_gguf(
+    gguf_path: str | Path, db_path: str | Path, model: str, log=print, *, layers: range | None = None, output: bool = True, embeddings: bool = True,
+) -> None:
     """Load everything inference needs straight from the GGUF, one layer at a time.
 
     Writes ``ffn_neurons`` (gate, up, value per neuron; experts included, a dense FFN as expert 0),
@@ -337,12 +366,16 @@ def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print)
     m = _quote(model)
     run_clickhouse(
         db,
-        f"ALTER TABLE ffn_neurons DROP PARTITION {m};" + f"\nALTER TABLE router DROP PARTITION {m};",
+        STAGE_TABLE_SQL + f"\nALTER TABLE llm_pipeline_stages DROP PARTITION {m};"
+        f"\nALTER TABLE ffn_neurons DROP PARTITION {m};\nALTER TABLE router DROP PARTITION {m};",
     )
 
-    layers = sorted({i.layer for i in g.tensor_infos() if i.layer >= 0})
+    if layers is None:
+        layer_ids = sorted({i.layer for i in g.tensor_infos() if i.layer >= 0})
+    else:
+        layer_ids = layers
     with tempfile.TemporaryDirectory() as tmp:
-        for layer in layers:
+        for layer in layer_ids:
             p = f"blk.{layer}."
             moe = g.has_tensor(p + "ffn_gate_inp.weight")
             if moe:
@@ -391,10 +424,13 @@ def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print)
             f"UNION ALL SELECT 'router', count() FROM router WHERE model = {m} FORMAT TSV",
         ).strip()
     )
-    load_vectors(gguf_path, db_path, model, log=log)
-    load_attention(gguf_path, db_path, model, log=log)
-    load_embeddings(gguf_path, db_path, model, log=log)
-    load_merges(gguf_path, db_path, model, log=log)
+    load_vectors(gguf_path, db_path, model, log=log, layers=layers, output=output)
+    load_attention(gguf_path, db_path, model, log=log, layers=layers)
+    load_embeddings(gguf_path, db_path, model, log=log, embeddings=embeddings, output=output)
+    if embeddings:
+        load_merges(gguf_path, db_path, model, log=log)
+    else:
+        run_clickhouse(db, f"ALTER TABLE merges DROP PARTITION {m};")
     load_model_row(gguf_path, db_path, model, log=log)
     compact(db_path, model, log=log)
 
@@ -451,6 +487,7 @@ def drop(db_path: str | Path, model: str, log=print) -> None:
     m = _quote(model)
     run_clickhouse(
         db_path,
-        "".join(f"ALTER TABLE {t} DROP PARTITION {m};\n" for t in TABLES) + f"DELETE FROM models WHERE model = {m};",
+        STAGE_TABLE_SQL + f"\nALTER TABLE llm_pipeline_stages DROP PARTITION {m};\n"
+        + "".join(f"ALTER TABLE {t} DROP PARTITION {m};\n" for t in TABLES) + f"DELETE FROM models WHERE model = {m};",
     )
     log(f"  dropped {model}")

@@ -109,6 +109,89 @@ Without a server, `clickhouse local` can run the same query while the database i
 clickhouse local --path data/llm --format TSVRaw --query "SELECT queryLLM('qwen3-30b-a3b', 'What is the capital of Japan?')"
 ```
 
+## Distributed generation
+The Granite demo starts a local cluster from a Granite 3.1 1B-A400M GGUF. Add `--baseline`
+to load a separate full-model server for comparison.
+
+```bash
+scripts/setup_cluster.sh models/granite-3.1-1b-a400m-instruct-Q8_0.gguf 3 --baseline
+scripts/demo_granite.sh "What is the capital of Japan?" 8
+scripts/setup_cluster.sh stop
+```
+
+The setup uses `data/granite-cluster` and HTTP ports starting at 18133. Set `CLUSTER_DIR`
+on both scripts to use another directory, and set `BASE_HTTP_PORT` at setup to choose a
+different starting port. After stopping the servers, `scripts/setup_cluster.sh start`
+reuses the loaded data.
+
+The demo measures generated tokens divided by elapsed generation time, including prefill.
+Tokenizer, text decoding and model loading are outside the timed region. With a baseline,
+both runs use the same prompt token IDs and output limit, and the script checks their output
+token IDs for equality. Use `RUNS=3 scripts/demo_granite.sh` to compare median throughput
+across repeated runs.
+
+
+
+Use `load-stage` to split a GGUF across ClickHouse servers. Each server loads a contiguous,
+zero-based, half-open range of Transformer layers. The first server holds the tokenizer and
+input embeddings. The last holds the output norm and projection, including the copy of the
+embedding matrix needed for a tied head.
+
+For example, split Qwen3 0.6B's 28 layers across two data directories. Use the same GGUF and
+model name on both nodes. Load the directories while their servers are stopped.
+
+```bash
+for stage in 0 1; do
+    clickhouse local --path "data/stage-${stage}" --queries-file sql/schema.sql
+done
+
+uv run clickhouse-llm load-stage models/Qwen3-0.6B-Q8_0.gguf \
+    --db data/stage-0 --model qwen3-0.6b --start 0 --end 14
+uv run clickhouse-llm load-stage models/Qwen3-0.6B-Q8_0.gguf \
+    --db data/stage-1 --model qwen3-0.6b --start 14 --end 28
+```
+
+To run both servers on localhost, start one per terminal from the repository root. Set
+`stage=0` in the first terminal and `stage=1` in the second.
+
+```bash
+stage=0
+db="data/stage-${stage}"
+clickhouse server --config-file=config/config.xml -- \
+    --path="${db}/" --tmp_path="${db}/tmp/" --user_files_path="${db}/user_files/" \
+    --format_schema_path="${db}/format_schemas/" --logger.log="${db}/server.log" \
+    --logger.errorlog="${db}/server.err.log" \
+    --http_port="$((18123 + stage))" --tcp_port="$((19000 + stage))"
+```
+
+List the servers' HTTP endpoints in layer order. For remote servers, use their direct,
+private HTTP(S) endpoints. The CLI can read `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD`
+for servers configured with authentication.
+
+```bash
+uv run clickhouse-llm generate "What is the capital of Japan?" --model qwen3-0.6b \
+    --stage http://127.0.0.1:18123 --stage http://127.0.0.1:18124 --max-tokens 32
+```
+
+The Python coordinator verifies that the loaded ranges cover the checkpoint in order and that
+all stages loaded the same GGUF. Stage 0 embeds the entire prompt during prefill. Each stage
+runs its local layers with the same causal attention used by the single-server query. The
+coordinator relays ordered `(pos UInt32, x Array(Float32))` rows in ClickHouse RowBinary format.
+The last stage runs the greedy output head on the final position. During decode the coordinator
+feeds each chosen token back into stage 0 with its absolute position. `--raw-prompt` accepts text
+that already includes any desired chat formatting.
+
+Each generation uses a separate HTTP session on every node. Its stage-local KV cache is a
+temporary Memory table. The sessions must reach the same servers for the whole generation.
+The CLI drops the temporary tables on exit, and ClickHouse expires abandoned sessions.
+After a stage error, run the generation again from the prompt. For multi-turn use, supply the
+conversation history with `--raw-prompt`; KV caches live for a single generation. The distributed
+entry point is the CLI. The existing `queryLLM` and OpenAI-compatible handler run on a server
+loaded with the full model.
+
+Every recursive CTE reads local tables. The HTTP pipeline works independently of the
+[recursive GLOBAL JOIN fix](https://github.com/ClickHouse/ClickHouse/pull/139645).
+
 ## Models
 
 The functions are the same for every model.

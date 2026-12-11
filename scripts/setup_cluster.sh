@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cluster_dir=${CLUSTER_DIR:-"$repo/data/granite-cluster"}
+uv_project=(uv run --project "$repo")
+
+usage() {
+    printf '%s\n' "Usage: $0 GGUF [STAGES] [--baseline]" "       $0 start|stop" >&2
+    exit 2
+}
+
+read_manifest() {
+    if [[ ! -s "$cluster_dir/cluster.tsv" ]]; then
+        printf 'No configured cluster at %s\n' "$cluster_dir" >&2
+        exit 1
+    fi
+    IFS=$'\t' read -r model stages base_port baseline < "$cluster_dir/cluster.tsv"
+    cluster_dir=$(cd -- "$cluster_dir" && pwd)
+}
+
+node_dir() {
+    if (( $1 == stages )); then
+        printf '%s/baseline' "$cluster_dir"
+    else
+        printf '%s/stage-%s' "$cluster_dir" "$1"
+    fi
+}
+
+node_running() {
+    local db=$1 pid command
+    [[ -s "$db/server.pid" ]] || return 1
+    read -r pid < "$db/server.pid"
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    command=$(ps -p "$pid" -o args=) || return 1
+    [[ $command == *clickhouse* && $command == *"--path=$db/"* ]]
+}
+
+stop_node() {
+    local db=$1 pid
+    if node_running "$db"; then
+        read -r pid < "$db/server.pid"
+        kill -TERM "$pid"
+        for (( attempt=0; attempt<90; attempt++ )); do
+            if ! node_running "$db"; then
+                return 0
+            fi
+            sleep 1
+        done
+        printf 'ClickHouse is still shutting down at %s\n' "$db" >&2
+        return 1
+    fi
+}
+
+start_nodes() {
+    local index db port attempt ready
+    local -a started=()
+    for (( index=0; index<stages+baseline; index++ )); do
+        db=$(node_dir "$index")
+        port=$((base_port + index))
+        if ! node_running "$db"; then
+            if curl -s --connect-timeout 1 --max-time 2 -o /dev/null "http://127.0.0.1:$port/ping"; then
+                printf 'HTTP port %s is already in use\n' "$port" >&2
+                ready=0
+                break
+            fi
+            started+=("$db")
+            if ! clickhouse server --config-file="$repo/config/config.xml" --daemon --pid-file="$db/server.pid" -- \
+                --path="$db/" --tmp_path="$db/tmp/" --user_files_path="$db/user_files/" \
+                --format_schema_path="$db/format_schemas/" --logger.log="$db/server.log" \
+                --logger.errorlog="$db/server.err.log" --http_port="$port" --tcp_port=0 \
+                --background_schedule_pool_size=16 --background_buffer_flush_schedule_pool_size=4 \
+                --background_message_broker_schedule_pool_size=4 --background_distributed_schedule_pool_size=4
+            then
+                ready=0
+                break
+            fi
+        fi
+        ready=0
+        for (( attempt=0; attempt<45; attempt++ )); do
+            if node_running "$db" && curl -fsS --max-time 1 "http://127.0.0.1:$port/ping" >/dev/null 2>&1; then
+                ready=1
+                break
+            fi
+            sleep 1
+        done
+        if (( ! ready )); then
+            printf 'ClickHouse did not start on port %s. Check %s/server.err.log\n' "$port" "$db" >&2
+            break
+        fi
+        printf '%s http://127.0.0.1:%s\n' "$(basename "$db")" "$port"
+    done
+    if (( ! ready )); then
+        for db in "${started[@]}"; do stop_node "$db" || true; done
+        return 1
+    fi
+}
+
+case ${1:-} in
+    start)
+        [[ $# == 1 ]] || usage
+        read_manifest
+        start_nodes
+        exit
+        ;;
+    stop)
+        [[ $# == 1 ]] || usage
+        read_manifest
+        status=0
+        for (( index=0; index<stages+baseline; index++ )); do
+            stop_node "$(node_dir "$index")" || status=1
+        done
+        exit "$status"
+        ;;
+    "") usage ;;
+esac
+
+gguf=$1
+shift
+stages=3
+baseline=0
+if [[ ${1:-} =~ ^[1-9][0-9]*$ ]]; then
+    stages=$1
+    shift
+fi
+if [[ ${1:-} == --baseline ]]; then
+    baseline=1
+    shift
+fi
+[[ $# == 0 && -f $gguf ]] || usage
+base_port=${BASE_HTTP_PORT:-18133}
+model=granite
+if [[ ! $base_port =~ ^[1-9][0-9]{0,4}$ ]] || (( base_port + stages + baseline > 65536 )); then
+    printf 'Invalid HTTP port range\n' >&2
+    exit 2
+fi
+
+n_layers=$("${uv_project[@]}" python - "$gguf" <<'PY'
+import sys
+
+from clickhouse_llm.reader import Config, GGUFModel
+
+config = Config.from_gguf(GGUFModel(sys.argv[1]))
+if config.arch != "granitemoe":
+    raise SystemExit(f"Expected a Granite MoE GGUF, got {config.arch}")
+print(config.n_layer)
+PY
+)
+if (( stages < 2 || stages > n_layers )); then
+    printf 'Choose 2 to %s stages for this model\n' "$n_layers" >&2
+    exit 2
+fi
+
+mkdir -p -- "$(dirname -- "$cluster_dir")"
+if ! mkdir -- "$cluster_dir"; then
+    printf 'Choose a new CLUSTER_DIR, or use start to reuse a configured cluster\n' >&2
+    exit 1
+fi
+cluster_dir=$(cd -- "$cluster_dir" && pwd)
+for (( index=0; index<stages+baseline; index++ )); do
+    db=$(node_dir "$index")
+    clickhouse local --path "$db" --queries-file "$repo/sql/schema.sql"
+    if (( index == stages )); then
+        "${uv_project[@]}" clickhouse-llm load "$gguf" --db "$db" --model "$model"
+    else
+        "${uv_project[@]}" clickhouse-llm load-stage "$gguf" --db "$db" --model "$model" \
+            --start "$(( index * n_layers / stages ))" --end "$(( (index + 1) * n_layers / stages ))"
+    fi
+done
+printf '%s\t%s\t%s\t%s\n' "$model" "$stages" "$base_port" "$baseline" > "$cluster_dir/cluster.tsv"
+start_nodes
