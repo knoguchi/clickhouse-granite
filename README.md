@@ -111,8 +111,9 @@ clickhouse local --path data/llm --format TSVRaw --query "SELECT queryLLM('qwen3
 
 ## Distributed generation
 
-Install ClickHouse and `uv`, then download the Granite 3.1 1B-A400M Q8_0 GGUF
-listed under Installation into `models/`. From the repository root, run:
+Use a ClickHouse build with the [recursive GLOBAL JOIN fix](https://github.com/ClickHouse/ClickHouse/pull/139645).
+The GGUF loader uses `uv`. Download the Granite 3.1 1B-A400M Q8_0 GGUF listed
+under Installation into `models/`, then run from the repository root:
 
 ```bash
 scripts/setup_cluster.sh models/granite-3.1-1b-a400m-instruct-Q8_0.gguf
@@ -120,7 +121,8 @@ scripts/demo_granite.sh "What is the capital of Japan?" 8
 ```
 
 Setup starts three local ClickHouse servers with data in `data/granite-cluster`
-and HTTP ports 18133–18135. Rerun the same setup command to reuse loaded data
+and HTTP ports 18133–18135. Native ports follow the HTTP ports for all configured
+servers, starting at 18136 for a three-stage cluster. Rerun the same setup command to reuse loaded data
 and start any stopped servers. If loading was interrupted, setup retries the
 unfinished nodes and keeps the completed ones. The demo starts any stopped servers
 in an already configured cluster before generating text. If a node fails to start,
@@ -139,10 +141,10 @@ scripts/setup_cluster.sh models/granite-3.1-1b-a400m-instruct-Q8_0.gguf --baseli
 scripts/demo_granite.sh "What is the capital of Japan?" 8
 ```
 
-The demo measures generated tokens divided by elapsed generation time, including prefill.
-Tokenizer, text decoding and model loading are outside the timed region. With a baseline,
-both runs use the same prompt token IDs and output limit, and the script checks their output
-token IDs for equality. Use `RUNS=3 scripts/demo_granite.sh` to compare median throughput
+The demo submits one ClickHouse query per generation. Its timing includes tokenization,
+prefill and decode. Chat formatting, text decoding and model loading are outside the
+timed region. With a baseline, both queries use the same formatted prompt and output
+limit. The script checks the output token IDs for equality. Use `RUNS=3 scripts/demo_granite.sh` to compare median throughput
 across repeated runs.
 
 Use `load-stage` to split a GGUF across ClickHouse servers. Each server loads a contiguous,
@@ -177,33 +179,29 @@ clickhouse server --config-file=config/config.xml -- \
     --http_port="$((18123 + stage))" --tcp_port="$((19000 + stage))"
 ```
 
-List the servers' HTTP endpoints in layer order. For remote servers, use their direct,
-private HTTP(S) endpoints. The CLI can read `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD`
-for servers configured with authentication.
+Install the distributed function on the first server, where the token embeddings
+and tokenizer are stored. Pass the native endpoints of the servers holding the
+checkpoint. Each server can use its existing ClickHouse network access settings.
 
 ```bash
-uv run clickhouse-llm generate "What is the capital of Japan?" --model qwen3-0.6b \
-    --stage http://127.0.0.1:18123 --stage http://127.0.0.1:18124 --max-tokens 32
+clickhouse client --port 19000 --queries-file sql/distributed.sql
 ```
 
-The Python coordinator verifies that the loaded ranges cover the checkpoint in order and that
-all stages loaded the same GGUF. Stage 0 embeds the entire prompt during prefill. Each stage
-runs its local layers with the same causal attention used by the single-server query. The
-coordinator relays ordered `(pos UInt32, x Array(Float32))` rows in ClickHouse RowBinary format.
-The last stage runs the greedy output head on the final position. During decode the coordinator
-feeds each chosen token back into stage 0 with its absolute position. `--raw-prompt` accepts text
-that already includes any desired chat formatting.
+```sql
+SELECT llm_detokenize(
+    'qwen3-0.6b',
+    llm_generate_distributed(
+        'qwen3-0.6b', '127.0.0.1:19000,127.0.0.1:19001',
+        llm_chat('qwen3-0.6b', 'What is the capital of Japan?'), 32
+    )
+);
+```
 
-Each generation uses a separate HTTP session on every node. Its stage-local KV cache is a
-temporary Memory table. The sessions must reach the same servers for the whole generation.
-The CLI drops the temporary tables on exit, and ClickHouse expires abandoned sessions.
-After a stage error, run the generation again from the prompt. For multi-turn use, supply the
-conversation history with `--raw-prompt`; KV caches live for a single generation. The distributed
-entry point is the CLI. The existing `queryLLM` and OpenAI-compatible handler run on a server
-loaded with the full model.
-
-Every recursive CTE reads local tables. The HTTP pipeline works independently of the
-[recursive GLOBAL JOIN fix](https://github.com/ClickHouse/ClickHouse/pull/139645).
+ClickHouse drives prefill and greedy decode with one recursive CTE. The working
+table on the first server holds hidden states and the KV cache for the life of the
+query. Distributed joins send activations to nodes with the matching weight rows
+to perform attention and FFN projections and the output head. The initiating
+server combines those results and computes causal attention over the KV rows.
 
 ## Models
 

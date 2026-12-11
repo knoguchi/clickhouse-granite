@@ -491,3 +491,30 @@ def drop(db_path: str | Path, model: str, log=print) -> None:
         + "".join(f"ALTER TABLE {t} DROP PARTITION {m};\n" for t in TABLES) + f"DELETE FROM models WHERE model = {m};",
     )
     log(f"  dropped {model}")
+
+
+def load_stage(gguf_path: str | Path, db_path: str | Path, model: str, start: int, end: int) -> None:
+    """Load the half-open layer range [start, end) into an offline ClickHouse data directory."""
+    import hashlib
+
+    from .reader import Config, GGUFModel
+
+    gguf = GGUFModel(gguf_path)
+    config = Config.from_gguf(gguf)
+    if not 0 <= start < end <= config.n_layer:
+        raise ValueError(f"expected 0 <= start < end <= {config.n_layer}")
+    available = {info.layer for info in gguf.tensor_infos()}
+    if not set(range(start, end)) <= available:
+        raise ValueError("GGUF is missing layers in the requested range")
+
+    with open(gguf_path, "rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    load_gguf(
+        gguf_path, db_path, model, layers=range(start, end),
+        embeddings=start == 0, output=end == config.n_layer,
+    )
+    run_clickhouse(
+        db_path,
+        f"INSERT INTO llm_pipeline_stages VALUES "
+        f"({_quote(model)}, {start}, {end}, {config.n_layer}, {config.n_embd}, '{digest}');",
+    )

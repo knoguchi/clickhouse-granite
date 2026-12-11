@@ -42,12 +42,13 @@ node_dir() {
 }
 
 node_running() {
-    local db=$1 pid command
+    local db=$1 tcp_port=${2:-} pid command
     [[ -s "$db/server.pid" ]] || return 1
     read -r pid < "$db/server.pid"
     [[ $pid =~ ^[0-9]+$ ]] || return 1
     command=$(ps -ww -p "$pid" -o args=) || return 1
-    [[ $command == *clickhouse* && $command == *"--path=$db/"* ]]
+    [[ $command == *clickhouse* && $command == *"--path=$db/"* ]] || return 1
+    [[ -z "$tcp_port" || $command == *"--tcp_port=$tcp_port "* || $command == *"--tcp_port=$tcp_port" ]]
 }
 
 stop_node() {
@@ -67,14 +68,24 @@ stop_node() {
 }
 
 start_nodes() {
-    local index db port attempt ready launch_pid startup_log status
+    local index db port tcp_port attempt ready launch_pid startup_log status
+    local tcp_base=$((base_port + stages + baseline))
+    if (( tcp_base + stages + baseline > 65536 )); then
+        printf 'HTTP and native port ranges exceed 65535\n' >&2
+        return 1
+    fi
     local -a started=()
     for (( index=0; index<stages+baseline; index++ )); do
         db=$(node_dir "$index")
         port=$((base_port + index))
+        tcp_port=$((tcp_base + index))
         startup_log="$db/startup.log"
         launch_pid=
         ready=0
+        if node_running "$db" && ! node_running "$db" "$tcp_port"; then
+            printf 'Restarting %s with native port %s for distributed SQL\n' "$db" "$tcp_port"
+            stop_node "$db" || break
+        fi
         if ! node_running "$db"; then
             if [[ ! -d "$db" ]]; then
                 printf 'ClickHouse data directory is missing at %s\n' "$db" >&2
@@ -89,14 +100,14 @@ start_nodes() {
             nohup clickhouse server --config-file="$repo/config/config.xml" --pid-file="$db/server.pid" -- \
                 --path="$db/" --tmp_path="$db/tmp/" --user_files_path="$db/user_files/" \
                 --format_schema_path="$db/format_schemas/" --logger.log="$db/server.log" \
-                --logger.errorlog="$db/server.err.log" --http_port="$port" --tcp_port=0 \
+                --logger.errorlog="$db/server.err.log" --http_port="$port" --tcp_port="$tcp_port" \
                 --background_schedule_pool_size=16 --background_buffer_flush_schedule_pool_size=4 \
                 --background_message_broker_schedule_pool_size=4 --background_distributed_schedule_pool_size=4 \
                 </dev/null >"$startup_log" 2>&1 9>&- &
             launch_pid=$!
         fi
         for (( attempt=0; attempt<45; attempt++ )); do
-            if node_running "$db" && curl -fsS --max-time 1 "http://127.0.0.1:$port/ping" >/dev/null 2>&1; then
+            if node_running "$db" "$tcp_port" && curl -fsS --max-time 1 "http://127.0.0.1:$port/ping" >/dev/null 2>&1; then
                 ready=1
                 break
             fi
@@ -131,6 +142,7 @@ start_nodes() {
         for db in ${started[@]+"${started[@]}"}; do stop_node "$db" || true; done
         return 1
     fi
+    clickhouse client --host 127.0.0.1 --port "$tcp_base" --queries-file "$repo/sql/distributed.sql"
 }
 
 case ${1:-} in
@@ -172,7 +184,7 @@ fi
 [[ $# == 0 && -f $gguf ]] || usage
 base_port=${BASE_HTTP_PORT:-18133}
 model=granite
-if [[ ! $base_port =~ ^[1-9][0-9]{0,4}$ ]] || (( base_port + stages + baseline > 65536 )); then
+if [[ ! $base_port =~ ^[1-9][0-9]{0,4}$ ]] || (( base_port + 2 * (stages + baseline) > 65536 )); then
     printf 'Invalid HTTP port range\n' >&2
     exit 2
 fi

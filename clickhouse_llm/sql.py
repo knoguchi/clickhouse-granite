@@ -175,6 +175,27 @@ WHERE c.kind = 'kv'"""
             f"AND layer IN {self.L} AND expert = 0) AS w"
         )
 
+    def _projection_source(self, src: str, kinds: list[str]) -> str:
+        return f"FROM {src} AS s\nCROSS JOIN {self._weights(kinds)}"
+
+    def _router_source(self) -> str:
+        return (
+            "FROM h2 AS s\n"
+            f"        CROSS JOIN (SELECT expert, key FROM router WHERE model = {self.m} AND layer IN {self.L}) AS ro"
+        )
+
+    def _ffn_source(self) -> str:
+        return (
+            f"FROM (SELECT expert, gate, up, value FROM ffn_neurons WHERE model = {self.m} AND layer IN {self.L}) AS n\n"
+            "    INNER JOIN routed AS wt ON wt.expert = n.expert"
+        )
+
+    def _head_source(self) -> str:
+        return (
+            f"FROM (SELECT token_id, vec, toUInt8(1) AS one FROM unembed WHERE model = {self.m}) AS u\n"
+            "INNER JOIN f ON f.one = u.one"
+        )
+
     def _attention(self) -> str:
         """Attention of one new token over the keys/values ``Ks``/``Vs`` of every position up to
         its own (Array(Array(Float32)), all KV heads side by side), with its query ``q``:
@@ -203,7 +224,7 @@ WHERE c.kind = 'kv'"""
         iteration, so a CTE read twice doubles its whole subtree's planning on every step. The
         chain carries the columns that later steps need (x, k, v, pos, layer, lim) instead of
         joining back, and the K/V of the new tokens leave with the residual stream at the end."""
-        m, L = self.m, self.L
+        L = self.L
         carry = "s.t AS t, s.pos AS pos, s.layer AS layer, s.lim AS lim"
         agg = "s.t AS t, any(s.pos) AS pos, any(s.layer) AS layer, any(s.lim) AS lim"
         q = self._proj("s", "h", "w.tensor = 'attn_q'")
@@ -226,7 +247,7 @@ WHERE c.kind = 'kv'"""
             (
                 "qkv",
                 f"SELECT {agg}, any(s.x) AS x, {q} AS q, {k} AS k, {v} AS v\n"
-                f"FROM h1 AS s\nCROSS JOIN {self._weights(['attn_q', 'attn_k', 'attn_v'])}\nGROUP BY s.t",
+                f"{self._projection_source('h1', ['attn_q', 'attn_k', 'attn_v'])}\nGROUP BY s.t",
             ),
             (
                 "rot",
@@ -259,7 +280,7 @@ WHERE new = 1""",
             (
                 "x1",
                 f"SELECT {agg}, any(s.k) AS k, any(s.v) AS v, {residual_add('any(s.x)', o)} AS x\n"
-                f"FROM att AS s\nCROSS JOIN {self._weights(['attn_output'])}\nGROUP BY s.t",
+                f"{self._projection_source('att', ['attn_output'])}\nGROUP BY s.t",
             ),
             (
                 "h2",
@@ -278,8 +299,7 @@ FROM
     FROM
     (
         SELECT {carry}, s.k AS k, s.v AS v, s.x AS x, s.h AS h, ro.expert AS expert, dotProduct(ro.key, s.h) AS logit
-        FROM h2 AS s
-        CROSS JOIN (SELECT expert, key FROM router WHERE model = {m} AND layer IN {L}) AS ro
+        {self._router_source()}
         ORDER BY t, logit DESC
         LIMIT g_n_expert_used BY t
     )
@@ -297,8 +317,7 @@ FROM
     SELECT wt.t AS t, wt.pos AS pos, wt.layer AS layer, wt.lim AS lim, wt.k AS k, wt.v AS v, wt.x AS x,
            n.value AS value, dotProduct(n.gate, wt.h) AS gs,
            wt.w * (gs / (1 + exp(-gs))) * dotProduct(n.up, wt.h) AS c
-    FROM (SELECT expert, gate, up, value FROM ffn_neurons WHERE model = {m} AND layer IN {L}) AS n
-    INNER JOIN routed AS wt ON wt.expert = n.expert
+    {self._ffn_source()}
 )
 GROUP BY t""",
             ),
@@ -331,8 +350,7 @@ ARRAY JOIN ['{kv_kind}', 'x'] AS kd"""
 SELECT f.t AS t, any(f.pos) AS pos, any(f.lim) AS lim,
        argMax(u.token_id, dotProduct(u.vec, f.h)) AS next,
        arrayMap(p -> toFloat32(p.2 / g_logit_scale), arraySort(groupArray((u.token_id, dotProduct(u.vec, f.h))))) AS logits
-FROM (SELECT token_id, vec, toUInt8(1) AS one FROM unembed WHERE model = {m}) AS u
-INNER JOIN f ON f.one = u.one
+{self._head_source()}
 GROUP BY f.t""",
             ),
             (
