@@ -110,27 +110,37 @@ clickhouse local --path data/llm --format TSVRaw --query "SELECT queryLLM('qwen3
 ```
 
 ## Distributed generation
-The Granite demo starts a local cluster from a Granite 3.1 1B-A400M GGUF. Add `--baseline`
-to load a separate full-model server for comparison.
+
+Install ClickHouse and `uv`, then download the Granite 3.1 1B-A400M Q8_0 GGUF
+listed under Installation into `models/`. From the repository root, run:
 
 ```bash
-scripts/setup_cluster.sh models/granite-3.1-1b-a400m-instruct-Q8_0.gguf 3 --baseline
+scripts/setup_cluster.sh models/granite-3.1-1b-a400m-instruct-Q8_0.gguf
 scripts/demo_granite.sh "What is the capital of Japan?" 8
-scripts/setup_cluster.sh stop
 ```
 
-The setup uses `data/granite-cluster` and HTTP ports starting at 18133. Set `CLUSTER_DIR`
-on both scripts to use another directory, and set `BASE_HTTP_PORT` at setup to choose a
-different starting port. After stopping the servers, `scripts/setup_cluster.sh start`
-reuses the loaded data.
+Setup starts three local ClickHouse servers with data in `data/granite-cluster`
+and HTTP ports 18133–18135. Rerun the same setup command to reuse loaded data
+and start any stopped servers. If loading was interrupted, setup retries the
+unfinished nodes and keeps the completed ones.
+
+Use `scripts/setup_cluster.sh stop` to stop the servers and `scripts/setup_cluster.sh start`
+to restart them using the existing data, without the GGUF file.
+For a throughput comparison, pass `--baseline` to the initial setup. If you already
+have a cluster, use a separate directory and port range for the comparison:
+
+```bash
+export CLUSTER_DIR="$PWD/data/granite-benchmark"
+export BASE_HTTP_PORT=18233
+scripts/setup_cluster.sh models/granite-3.1-1b-a400m-instruct-Q8_0.gguf --baseline
+scripts/demo_granite.sh "What is the capital of Japan?" 8
+```
 
 The demo measures generated tokens divided by elapsed generation time, including prefill.
 Tokenizer, text decoding and model loading are outside the timed region. With a baseline,
 both runs use the same prompt token IDs and output limit, and the script checks their output
 token IDs for equality. Use `RUNS=3 scripts/demo_granite.sh` to compare median throughput
 across repeated runs.
-
-
 
 Use `load-stage` to split a GGUF across ClickHouse servers. Each server loads a contiguous,
 zero-based, half-open range of Transformer layers. The first server holds the tokenizer and

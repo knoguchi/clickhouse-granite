@@ -10,13 +10,27 @@ usage() {
     exit 2
 }
 
+lock_cluster() {
+    cluster_dir=$(cd -- "$cluster_dir" && pwd)
+    exec 9>"$cluster_dir/.setup.lock"
+    if ! "${uv_project[@]}" python -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 9<&9; then
+        printf 'Could not lock %s. Wait for any other cluster command to finish.\n' "$cluster_dir" >&2
+        exit 1
+    fi
+}
+
+write_state() {
+    local path=$1 contents=$2
+    printf '%s\n' "$contents" > "$path.tmp"
+    mv -f -- "$path.tmp" "$path"
+}
+
 read_manifest() {
     if [[ ! -s "$cluster_dir/cluster.tsv" ]]; then
         printf 'No configured cluster at %s\n' "$cluster_dir" >&2
         exit 1
     fi
     IFS=$'\t' read -r model stages base_port baseline < "$cluster_dir/cluster.tsv"
-    cluster_dir=$(cd -- "$cluster_dir" && pwd)
 }
 
 node_dir() {
@@ -32,12 +46,12 @@ node_running() {
     [[ -s "$db/server.pid" ]] || return 1
     read -r pid < "$db/server.pid"
     [[ $pid =~ ^[0-9]+$ ]] || return 1
-    command=$(ps -p "$pid" -o args=) || return 1
+    command=$(ps -ww -p "$pid" -o args=) || return 1
     [[ $command == *clickhouse* && $command == *"--path=$db/"* ]]
 }
 
 stop_node() {
-    local db=$1 pid
+    local db=$1 pid attempt
     if node_running "$db"; then
         read -r pid < "$db/server.pid"
         kill -TERM "$pid"
@@ -70,7 +84,7 @@ start_nodes() {
                 --format_schema_path="$db/format_schemas/" --logger.log="$db/server.log" \
                 --logger.errorlog="$db/server.err.log" --http_port="$port" --tcp_port=0 \
                 --background_schedule_pool_size=16 --background_buffer_flush_schedule_pool_size=4 \
-                --background_message_broker_schedule_pool_size=4 --background_distributed_schedule_pool_size=4
+                --background_message_broker_schedule_pool_size=4 --background_distributed_schedule_pool_size=4 9>&-
             then
                 ready=0
                 break
@@ -91,7 +105,7 @@ start_nodes() {
         printf '%s http://127.0.0.1:%s\n' "$(basename "$db")" "$port"
     done
     if (( ! ready )); then
-        for db in "${started[@]}"; do stop_node "$db" || true; done
+        for db in ${started[@]+"${started[@]}"}; do stop_node "$db" || true; done
         return 1
     fi
 }
@@ -99,12 +113,17 @@ start_nodes() {
 case ${1:-} in
     start)
         [[ $# == 1 ]] || usage
+        [[ -d "$cluster_dir" ]] || { printf 'Run setup first for %s\n' "$cluster_dir" >&2; exit 1; }
+        lock_cluster
         read_manifest
         start_nodes
         exit
         ;;
     stop)
         [[ $# == 1 ]] || usage
+        [[ -d "$cluster_dir" ]] || exit 0
+        lock_cluster
+        [[ -s "$cluster_dir/cluster.tsv" ]] || exit 0
         read_manifest
         status=0
         for (( index=0; index<stages+baseline; index++ )); do
@@ -135,7 +154,8 @@ if [[ ! $base_port =~ ^[1-9][0-9]{0,4}$ ]] || (( base_port + stages + baseline >
     exit 2
 fi
 
-n_layers=$("${uv_project[@]}" python - "$gguf" <<'PY'
+model_info=$("${uv_project[@]}" python - "$gguf" <<'PY'
+import hashlib
 import sys
 
 from clickhouse_llm.reader import Config, GGUFModel
@@ -143,29 +163,74 @@ from clickhouse_llm.reader import Config, GGUFModel
 config = Config.from_gguf(GGUFModel(sys.argv[1]))
 if config.arch != "granitemoe":
     raise SystemExit(f"Expected a Granite MoE GGUF, got {config.arch}")
-print(config.n_layer)
+with open(sys.argv[1], "rb") as source:
+    print(config.n_layer, hashlib.file_digest(source, "sha256").hexdigest())
 PY
 )
+read -r n_layers checkpoint <<< "$model_info"
 if (( stages < 2 || stages > n_layers )); then
     printf 'Choose 2 to %s stages for this model\n' "$n_layers" >&2
     exit 2
 fi
 
-mkdir -p -- "$(dirname -- "$cluster_dir")"
-if ! mkdir -- "$cluster_dir"; then
-    printf 'Choose a new CLUSTER_DIR, or use start to reuse a configured cluster\n' >&2
-    exit 1
-fi
-cluster_dir=$(cd -- "$cluster_dir" && pwd)
-for (( index=0; index<stages+baseline; index++ )); do
-    db=$(node_dir "$index")
-    clickhouse local --path "$db" --queries-file "$repo/sql/schema.sql"
-    if (( index == stages )); then
-        "${uv_project[@]}" clickhouse-llm load "$gguf" --db "$db" --model "$model"
-    else
-        "${uv_project[@]}" clickhouse-llm load-stage "$gguf" --db "$db" --model "$model" \
-            --start "$(( index * n_layers / stages ))" --end "$(( (index + 1) * n_layers / stages ))"
+mkdir -p -- "$cluster_dir"
+lock_cluster
+manifest="$cluster_dir/cluster.tsv"
+setup_state="$cluster_dir/setup.tsv"
+layout=$(printf '%s\t%s\t%s\t%s' "$model" "$stages" "$base_port" "$baseline")
+spec=$(printf '%s\t%s\t%s' "$layout" "$n_layers" "$checkpoint")
+
+if [[ -f "$setup_state" ]]; then
+    if [[ $(cat -- "$setup_state") != "$spec" ]]; then
+        printf 'Setup arguments differ from %s. Use the original options or a new CLUSTER_DIR.\n' "$cluster_dir" >&2
+        exit 1
     fi
-done
-printf '%s\t%s\t%s\t%s\n' "$model" "$stages" "$base_port" "$baseline" > "$cluster_dir/cluster.tsv"
+elif [[ -f "$manifest" ]]; then
+    # A completed cluster from an older script has no setup state. Check stage 0's checkpoint.
+    if [[ $(cat -- "$manifest") != "$layout" ]]; then
+        printf 'Setup arguments differ from %s. Use the original options or a new CLUSTER_DIR.\n' "$cluster_dir" >&2
+        exit 1
+    fi
+    db=$(node_dir 0)
+    query="SELECT checkpoint FROM llm_pipeline_stages WHERE model = 'granite' AND layer_start = 0"
+    if node_running "$db"; then
+        existing_checkpoint=$(curl -fsS --max-time 5 --data-binary "$query" "http://127.0.0.1:$base_port/")
+    else
+        existing_checkpoint=$(clickhouse local --path "$db" --query "$query")
+    fi
+    if [[ "$existing_checkpoint" != "$checkpoint" ]]; then
+        printf 'GGUF checkpoint differs from %s. Use the original GGUF or a new CLUSTER_DIR.\n' "$cluster_dir" >&2
+        exit 1
+    fi
+    write_state "$setup_state" "$spec"
+else
+    for db in "$cluster_dir"/stage-* "$cluster_dir"/baseline; do
+        if [[ -e "$db" ]]; then
+            printf 'Existing node data without setup metadata at %s. Use a new CLUSTER_DIR.\n' "$db" >&2
+            exit 1
+        fi
+    done
+    write_state "$setup_state" "$spec"
+fi
+
+if [[ ! -f "$manifest" ]]; then
+    for (( index=0; index<stages+baseline; index++ )); do
+        db=$(node_dir "$index")
+        if [[ -f "$db/.loaded" ]]; then
+            printf 'Reusing loaded data at %s\n' "$db"
+            continue
+        fi
+        clickhouse local --path "$db" --queries-file "$repo/sql/schema.sql"
+        if (( index == stages )); then
+            "${uv_project[@]}" clickhouse-llm load "$gguf" --db "$db" --model "$model"
+        else
+            "${uv_project[@]}" clickhouse-llm load-stage "$gguf" --db "$db" --model "$model" \
+                --start "$(( index * n_layers / stages ))" --end "$(( (index + 1) * n_layers / stages ))"
+        fi
+        write_state "$db/.loaded" "$checkpoint"
+    done
+    write_state "$manifest" "$layout"
+else
+    printf 'Reusing loaded cluster at %s\n' "$cluster_dir"
+fi
 start_nodes
