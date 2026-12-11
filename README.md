@@ -122,7 +122,8 @@ scripts/demo_granite.sh "What is the capital of Japan?" 8
 Setup starts three local ClickHouse servers with data in `data/granite-cluster`
 and HTTP ports 18133–18135. Rerun the same setup command to reuse loaded data
 and start any stopped servers. If loading was interrupted, setup retries the
-unfinished nodes and keeps the completed ones.
+unfinished nodes and keeps the completed ones. The demo starts any stopped servers
+in an already configured cluster before generating text.
 
 Use `scripts/setup_cluster.sh stop` to stop the servers and `scripts/setup_cluster.sh start`
 to restart them using the existing data, without the GGUF file.

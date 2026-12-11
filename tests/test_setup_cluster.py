@@ -51,11 +51,14 @@ exec "$REAL_CLICKHOUSE" "$@"
         "BASE_HTTP_PORT": str(two_available_ports()),
     }
 
-    def setup(*args, **overrides):
+    def run_script(name, *args, **overrides):
         return subprocess.run(
-            ["bash", str(REPO / "scripts" / "setup_cluster.sh"), *args], cwd=REPO,
+            ["bash", str(REPO / "scripts" / name), *args], cwd=REPO,
             env=env | overrides, capture_output=True, text=True, timeout=180,
         )
+
+    def setup(*args, **overrides):
+        return run_script("setup_cluster.sh", *args, **overrides)
 
     def succeeds(*args):
         result = setup(*args)
@@ -64,6 +67,10 @@ exec "$REAL_CLICKHOUSE" "$@"
 
     args = (str(gguf), "2")
     try:
+        unconfigured = run_script("demo_granite.sh")
+        assert unconfigured.returncode != 0
+        assert "scripts/setup_cluster.sh models/granite-" in unconfigured.stderr
+
         interrupted = setup(*args, FAIL_SECOND_NODE="1")
         assert interrupted.returncode == 42, interrupted.stdout + interrupted.stderr
         loaded = cluster / "stage-0" / ".loaded"
@@ -82,7 +89,9 @@ exec "$REAL_CLICKHOUSE" "$@"
 
         succeeds("stop")
         succeeds("stop")
-        assert "Reusing loaded cluster" in succeeds(*args)
+        demo = run_script("demo_granite.sh", "ab", "3")
+        assert demo.returncode == 0, demo.stdout + demo.stderr
+        assert "Granite:" in demo.stdout
         assert loaded.stat().st_mtime_ns == first_load
         assert pid_file.is_file()
     finally:

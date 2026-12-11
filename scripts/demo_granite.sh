@@ -8,9 +8,11 @@ if (( $# > 2 )); then
     exit 2
 fi
 if [[ ! -s "$cluster_dir/cluster.tsv" ]]; then
-    printf 'Run setup_cluster.sh first. No configured cluster at %s\n' "$cluster_dir" >&2
+    printf 'No configured cluster at %s. Run this from the repository root:\n' "$cluster_dir" >&2
+    printf '  scripts/setup_cluster.sh models/granite-3.1-1b-a400m-instruct-Q8_0.gguf\n' >&2
     exit 1
 fi
+"$repo/scripts/setup_cluster.sh" start >&2
 IFS=$'\t' read -r model stages base_port baseline < "$cluster_dir/cluster.tsv"
 
 uv run --project "$repo" python - "$model" "$stages" "$base_port" "$baseline" \
