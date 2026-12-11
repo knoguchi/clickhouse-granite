@@ -67,6 +67,32 @@ stop_node() {
     fi
 }
 
+stage_http_ready() {
+    local port=$1
+    [[ $(curl -fsS --max-time 2 "http://127.0.0.1:$port/llm/stage-ready" 2>/dev/null) == stage-ready ]]
+}
+
+install_stage_sql() {
+    local tcp_base=$1 index port
+    for (( index=0; index<stages; index++ )); do
+        clickhouse client --host 127.0.0.1 --port "$((tcp_base + index))" --queries-file "$repo/sql/staged.sql" || return
+    done
+    {
+        for (( index=0; index<stages; index++ )); do
+            port=$((base_port + index))
+            printf "CREATE DICTIONARY IF NOT EXISTS llm_stage_%s (request String, response String)\n" "$port"
+            printf "PRIMARY KEY request SOURCE(HTTP(URL 'http://127.0.0.1:%s/llm/stage?wait_end_of_query=1' FORMAT 'RowBinary'))\n" "$port"
+            printf 'LAYOUT(COMPLEX_KEY_DIRECT());\n'
+        done
+        printf 'CREATE OR REPLACE FUNCTION llm_dispatch_stage AS (stage_idx_, stage_request_) -> multiIf(\n'
+        for (( index=0; index<stages; index++ )); do
+            port=$((base_port + index))
+            printf "    stage_idx_ = %s, dictGet('llm_stage_%s', 'response', tuple(stage_request_)),\n" "$index" "$port"
+        done
+        printf "    toString(throwIf(stage_idx_ >= %s, 'No configured stage for this index')));\n" "$stages"
+    } | clickhouse client --host 127.0.0.1 --port "$tcp_base" --multiquery
+}
+
 start_nodes() {
     local index db port tcp_port attempt ready launch_pid startup_log status
     local tcp_base=$((base_port + stages + baseline))
@@ -82,8 +108,8 @@ start_nodes() {
         startup_log="$db/startup.log"
         launch_pid=
         ready=0
-        if node_running "$db" && ! node_running "$db" "$tcp_port"; then
-            printf 'Restarting %s with native port %s for distributed SQL\n' "$db" "$tcp_port"
+        if node_running "$db" && { ! node_running "$db" "$tcp_port" || { (( index < stages )) && ! stage_http_ready "$port"; }; }; then
+            printf 'Restarting %s with the stage query handler and native port %s\n' "$db" "$tcp_port"
             stop_node "$db" || break
         fi
         if ! node_running "$db"; then
@@ -107,7 +133,11 @@ start_nodes() {
             launch_pid=$!
         fi
         for (( attempt=0; attempt<45; attempt++ )); do
-            if node_running "$db" "$tcp_port" && curl -fsS --max-time 1 "http://127.0.0.1:$port/ping" >/dev/null 2>&1; then
+            if node_running "$db" "$tcp_port" && {
+                if (( index < stages )); then stage_http_ready "$port"
+                else curl -fsS --max-time 1 "http://127.0.0.1:$port/ping" >/dev/null 2>&1
+                fi
+            }; then
                 ready=1
                 break
             fi
@@ -142,7 +172,8 @@ start_nodes() {
         for db in ${started[@]+"${started[@]}"}; do stop_node "$db" || true; done
         return 1
     fi
-    clickhouse client --host 127.0.0.1 --port "$tcp_base" --queries-file "$repo/sql/distributed.sql"
+    clickhouse client --host 127.0.0.1 --port "$tcp_base" --queries-file "$repo/sql/distributed.sql" || return
+    install_stage_sql "$tcp_base"
 }
 
 case ${1:-} in

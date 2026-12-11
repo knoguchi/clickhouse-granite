@@ -38,6 +38,30 @@ FORMAT RawBLOB</query>
         <content_type>application/json; charset=utf-8</content_type>
       </handler>
     </rule>
+    <rule>
+      <url>/llm/stage-ready</url>
+      <methods>GET</methods>
+      <handler>
+        <type>predefined_query_handler</type>
+        <query>SELECT 'stage-ready' FORMAT TSVRaw</query>
+      </handler>
+    </rule>
+    <rule>
+      <url>/llm/stage</url>
+      <methods>POST</methods>
+      <handler>
+        <type>predefined_query_handler</type>
+        <query>WITH
+    {_request_body:String} AS body,
+    arrayFirst(i -&gt; ascii(substring(body, i, 1)) &lt; 128, range(1, 11)) AS prefix_size,
+    substring(body, prefix_size + 1) AS request
+SELECT request, assumeNotNull(llm_forward_stage(request)) AS response
+WHERE throwIf(prefix_size = 0 OR formatRowNoNewline('RowBinary', request) != body,
+              'Expected one RowBinary stage request') = 0
+FORMAT RowBinary</query>
+        <content_type>application/octet-stream</content_type>
+      </handler>
+    </rule>
     <defaults/>
   </http_handlers>
 </clickhouse>

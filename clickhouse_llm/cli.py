@@ -23,6 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     stage.add_argument("--end", required=True, type=int, help="last layer boundary, exclusive")
 
     sub.add_parser("distributed-functions", help="print the CREATE FUNCTION statement of sql/distributed.sql")
+    sub.add_parser("staged-functions", help="print the CREATE FUNCTION statements of sql/staged.sql")
 
     dr = sub.add_parser("drop", help="remove a model from a data directory")
     dr.add_argument("--db", required=True)
@@ -43,6 +44,10 @@ def main(argv: list[str] | None = None) -> int:
         load_stage(a.gguf, a.db, a.model, a.start, a.end)
     elif a.cmd == "distributed-functions":
         from .distributed_sql import functions_sql
+
+        sys.stdout.write(functions_sql())
+    elif a.cmd == "staged-functions":
+        from .staged_sql import functions_sql
 
         sys.stdout.write(functions_sql())
     elif a.cmd == "drop":

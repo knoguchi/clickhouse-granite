@@ -111,8 +111,7 @@ clickhouse local --path data/llm --format TSVRaw --query "SELECT queryLLM('qwen3
 
 ## Distributed generation
 
-Use a ClickHouse build with the [recursive GLOBAL JOIN fix](https://github.com/ClickHouse/ClickHouse/pull/139645).
-The GGUF loader uses `uv`. Download the Granite 3.1 1B-A400M Q8_0 GGUF listed
+Install ClickHouse and `uv` for cluster setup. Download the Granite 3.1 1B-A400M Q8_0 GGUF listed
 under Installation into `models/`, then run from the repository root:
 
 ```bash
@@ -141,12 +140,21 @@ scripts/setup_cluster.sh models/granite-3.1-1b-a400m-instruct-Q8_0.gguf --baseli
 scripts/demo_granite.sh "What is the capital of Japan?" 8
 ```
 
-The demo submits one ClickHouse query per generation. Its timing includes tokenization,
-prefill and decode. Chat formatting, text decoding and model loading are outside the
-timed region. With a baseline, both queries use the same formatted prompt and output
-limit. The script checks the output token IDs for equality. Use `RUNS=3 scripts/demo_granite.sh` to compare median throughput
-across repeated runs.
+The demo submits one ClickHouse query per generation. Each iteration of its SQL
+generation loop sends one HTTP request to the next ClickHouse stage. That server runs
+all of its local layers, and the last stage also picks the next token. The initiating
+server keeps the KV rows and sends each stage only its portion of the cache. The
+query uses direct HTTP dictionaries for these requests.
 
+The demo timing includes tokenization, prefill and decode. Chat formatting, text
+decoding and model loading are outside the timed region. With a baseline, both
+queries use the same formatted prompt and output limit. The script checks the
+output token IDs for equality. Use `RUNS=3 scripts/demo_granite.sh` to compare
+median throughput across repeated runs.
+
+For manual deployments, the alternative `llm_generate_distributed` path uses
+per-projection distributed joins and requires the
+[recursive GLOBAL JOIN fix](https://github.com/ClickHouse/ClickHouse/pull/139645).
 Use `load-stage` to split a GGUF across ClickHouse servers. Each server loads a contiguous,
 zero-based, half-open range of Transformer layers. The first server holds the tokenizer and
 input embeddings. The last holds the output norm and projection, including the copy of the

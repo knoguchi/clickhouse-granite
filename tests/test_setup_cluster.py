@@ -102,13 +102,28 @@ exec "$REAL_CLICKHOUSE" "$@"
         succeeds("stop")
         succeeds("stop")
         demo = run_script("demo_granite.sh", "ab", "3")
-        if demo.returncode == 0:
-            assert "Granite:" in demo.stdout
-        else:
-            assert "requires the recursive GLOBAL JOIN fix" in demo.stderr
-            assert "TOO_DEEP_RECURSION" in demo.stderr
+        assert demo.returncode == 0, demo.stdout + demo.stderr
+        assert "Granite:" in demo.stdout
         assert loaded.stat().st_mtime_ns == first_load
         assert pid_file.is_file()
+
+        first_native = int(env["BASE_HTTP_PORT"]) + 2
+
+        def native_query(port, query):
+            return subprocess.check_output(
+                [wrapper, "client", "--host", "127.0.0.1", "--port", str(port), "--query", query],
+                text=True, env=env, timeout=60,
+            ).strip()
+
+        def select_queries(port):
+            return int(native_query(port, "SELECT value FROM system.events WHERE event = 'InitialSelectQuery'"))
+
+        first_before = select_queries(first_native)
+        second_before = select_queries(first_native + 1)
+        tokens = native_query(first_native, "SELECT llm_generate_staged('granite', llm_chat('granite','ab'), 3, 2)")
+        assert len(tokens.strip("[]").split(",")) == 3
+        assert select_queries(first_native) - first_before == 5  # 3 stages, generator and counter
+        assert select_queries(first_native + 1) - second_before == 4  # 3 stages and counter
     finally:
         succeeds("stop")
 
@@ -127,7 +142,7 @@ def test_demo_reports_cluster_and_baseline_rates(tmp_path):
     client = tmp_path / "clickhouse"
     client.write_text("""#!/bin/sh
 case "$*" in
-    *llm_generate_distributed*) printf '[1,2,3,4]\\n'; printf '2.000\\n' >&2 ;;
+    *llm_generate_staged*) printf '[1,2,3,4]\\n'; printf '2.000\\n' >&2 ;;
     *llm_generate*) printf '[1,2,3,4]\\n'; printf '4.000\\n' >&2 ;;
     *llm_chat*) printf 'formatted prompt\\n' ;;
     *llm_detokenize*) printf 'Tokyo\\n' ;;

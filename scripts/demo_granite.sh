@@ -43,24 +43,6 @@ initiator=("${client[@]}" --port "$tcp_base" "--param_hosts=$hosts")
     WHERE model = {model:String}
     FORMAT Null"
 
-# Verify the recursive broadcast against the actual shards before running expensive inference.
-if ! "${initiator[@]}" "--param_depth=$((stages + 2))" "--param_stages=$stages" --query "
-    WITH RECURSIVE route AS (
-        SELECT toUInt32(0) AS boundary
-        UNION ALL
-        SELECT stage.layer_end
-        FROM remote({hosts:String}, currentDatabase(), 'llm_pipeline_stages') AS stage
-        GLOBAL INNER JOIN (SELECT boundary FROM route) AS previous ON stage.layer_start = previous.boundary
-        WHERE stage.model = {model:String}
-    )
-    SELECT throwIf(count() != {stages:UInt32} + 1, 'Recursive stage routing failed')
-    FROM route
-    SETTINGS max_recursive_cte_evaluation_depth = {depth:UInt32}
-    FORMAT Null"; then
-    printf 'This demo requires the recursive GLOBAL JOIN fix (ClickHouse PR #139645).\n' >&2
-    exit 1
-fi
-
 prompt=$("${initiator[@]}" "--param_question=$question" --query \
     'SELECT llm_chat({model:String}, {question:String}) FORMAT TSVRaw')
 tmpdir=$(mktemp -d)
@@ -69,7 +51,7 @@ trap 'rm -f -- "$tmpdir/elapsed" "$tmpdir/cluster" "$tmpdir/single"; rmdir -- "$
 measure() {
     local mode=$1 port=$2 query=$3 elapsed count rate
     measured_tokens=$("${client[@]}" --port "$port" "--param_hosts=$hosts" "--param_prompt=$prompt" \
-        "--param_limit=$max_tokens" --time --query "$query FORMAT TSVRaw" 2>"$tmpdir/elapsed") || {
+        "--param_limit=$max_tokens" "--param_stages=$stages" --time --query "$query FORMAT TSVRaw" 2>"$tmpdir/elapsed") || {
         cat "$tmpdir/elapsed" >&2
         return 1
     }
@@ -80,7 +62,7 @@ measure() {
     printf '%s, run %s: %s generated tokens in %.3f s (%.3f tokens/s)\n' "$mode" "$run" "$count" "$elapsed" "$rate"
 }
 
-cluster_sql='SELECT llm_generate_distributed({model:String}, {hosts:String}, {prompt:String}, {limit:UInt32})'
+cluster_sql='SELECT llm_generate_staged({model:String}, {prompt:String}, {limit:UInt32}, {stages:UInt32})'
 single_sql='SELECT llm_generate({model:String}, {prompt:String}, {limit:UInt32})'
 for (( run=1; run<=runs; run++ )); do
     if (( baseline && run % 2 == 0 )); then
