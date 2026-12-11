@@ -40,6 +40,10 @@ def test_setup_resumes_and_reuses_loaded_nodes(tmp_path):
 if [ "${FAIL_SECOND_NODE:-}" = 1 ] && [ "$1" = local ] && [ "$3" = "$CLUSTER_DIR/stage-1" ]; then
     exit 42
 fi
+if [ "${FAIL_SERVER_START:-}" = 1 ] && [ "$1" = server ]; then
+    echo "Simulated failure before the ClickHouse logger starts" >&2
+    exit 73
+fi
 exec "$REAL_CLICKHOUSE" "$@"
 """)
     wrapper.chmod(0o755)
@@ -76,7 +80,14 @@ exec "$REAL_CLICKHOUSE" "$@"
         loaded = cluster / "stage-0" / ".loaded"
         first_load = loaded.stat().st_mtime_ns
         assert not (cluster / "cluster.tsv").exists()
-        assert "Reusing loaded data" in succeeds(*args)
+        startup_failure = setup(*args, FAIL_SERVER_START="1")
+        assert startup_failure.returncode == 1, startup_failure.stdout + startup_failure.stderr
+        assert "Reusing loaded data" in startup_failure.stdout
+        assert "(exit 73)" in startup_failure.stderr
+        assert "Simulated failure before the ClickHouse logger starts" in startup_failure.stderr
+        assert not (cluster / "stage-0" / "server.err.log").exists()
+
+        assert "Reusing loaded cluster" in succeeds(*args)
         assert loaded.stat().st_mtime_ns == first_load
 
         pid_file = cluster / "stage-0" / "server.pid"

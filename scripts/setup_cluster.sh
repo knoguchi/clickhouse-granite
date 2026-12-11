@@ -67,39 +67,62 @@ stop_node() {
 }
 
 start_nodes() {
-    local index db port attempt ready
+    local index db port attempt ready launch_pid startup_log status
     local -a started=()
     for (( index=0; index<stages+baseline; index++ )); do
         db=$(node_dir "$index")
         port=$((base_port + index))
+        startup_log="$db/startup.log"
+        launch_pid=
+        ready=0
         if ! node_running "$db"; then
+            if [[ ! -d "$db" ]]; then
+                printf 'ClickHouse data directory is missing at %s\n' "$db" >&2
+                break
+            fi
             if curl -s --connect-timeout 1 --max-time 2 -o /dev/null "http://127.0.0.1:$port/ping"; then
                 printf 'HTTP port %s is already in use\n' "$port" >&2
-                ready=0
                 break
             fi
             started+=("$db")
-            if ! clickhouse server --config-file="$repo/config/config.xml" --daemon --pid-file="$db/server.pid" -- \
+            # Keep startup output even if ClickHouse exits before initializing its own logger.
+            nohup clickhouse server --config-file="$repo/config/config.xml" --pid-file="$db/server.pid" -- \
                 --path="$db/" --tmp_path="$db/tmp/" --user_files_path="$db/user_files/" \
                 --format_schema_path="$db/format_schemas/" --logger.log="$db/server.log" \
                 --logger.errorlog="$db/server.err.log" --http_port="$port" --tcp_port=0 \
                 --background_schedule_pool_size=16 --background_buffer_flush_schedule_pool_size=4 \
-                --background_message_broker_schedule_pool_size=4 --background_distributed_schedule_pool_size=4 9>&-
-            then
-                ready=0
-                break
-            fi
+                --background_message_broker_schedule_pool_size=4 --background_distributed_schedule_pool_size=4 \
+                </dev/null >"$startup_log" 2>&1 9>&- &
+            launch_pid=$!
         fi
-        ready=0
         for (( attempt=0; attempt<45; attempt++ )); do
             if node_running "$db" && curl -fsS --max-time 1 "http://127.0.0.1:$port/ping" >/dev/null 2>&1; then
                 ready=1
                 break
             fi
+            if [[ -n "$launch_pid" ]] && ! kill -0 "$launch_pid" 2>/dev/null; then
+                status=0
+                wait "$launch_pid" || status=$?
+                printf 'ClickHouse exited during startup on port %s (exit %s).\n' "$port" "$status" >&2
+                break
+            fi
             sleep 1
         done
         if (( ! ready )); then
-            printf 'ClickHouse did not start on port %s. Check %s/server.err.log\n' "$port" "$db" >&2
+            printf 'ClickHouse did not start on port %s.\n' "$port" >&2
+            if [[ -s "$startup_log" ]]; then
+                printf 'Startup output from %s\n' "$startup_log" >&2
+                tail -n 30 "$startup_log" >&2
+            fi
+            if [[ -s "$db/server.err.log" ]]; then
+                printf 'ClickHouse error log at %s\n' "$db/server.err.log" >&2
+                if [[ ! -s "$startup_log" ]]; then
+                    tail -n 30 "$db/server.err.log" >&2
+                fi
+            fi
+            if [[ -n "$launch_pid" ]] && ! node_running "$db"; then
+                kill -TERM "$launch_pid" 2>/dev/null || true
+            fi
             break
         fi
         printf '%s http://127.0.0.1:%s\n' "$(basename "$db")" "$port"
