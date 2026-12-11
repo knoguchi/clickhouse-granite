@@ -111,3 +111,36 @@ exec "$REAL_CLICKHOUSE" "$@"
         assert pid_file.is_file()
     finally:
         succeeds("stop")
+
+
+def test_demo_reports_cluster_and_baseline_rates(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    demo = scripts / "demo_granite.sh"
+    shutil.copyfile(REPO / "scripts" / demo.name, demo)
+    setup = scripts / "setup_cluster.sh"
+    setup.write_text("#!/bin/sh\nexit 0\n")
+    setup.chmod(0o755)
+    cluster = tmp_path / "cluster"
+    cluster.mkdir()
+    (cluster / "cluster.tsv").write_text("granite\t2\t18133\t1\n")
+    client = tmp_path / "clickhouse"
+    client.write_text("""#!/bin/sh
+case "$*" in
+    *llm_generate_distributed*) printf '[1,2,3,4]\\n'; printf '2.000\\n' >&2 ;;
+    *llm_generate*) printf '[1,2,3,4]\\n'; printf '4.000\\n' >&2 ;;
+    *llm_chat*) printf 'formatted prompt\\n' ;;
+    *llm_detokenize*) printf 'Tokyo\\n' ;;
+esac
+""")
+    client.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(demo)], check=True, capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+             "CLUSTER_DIR": str(cluster), "RUNS": "2"},
+    )
+    assert "cluster, run 1: 4 generated tokens in 2.000 s (2.000 tokens/s)" in result.stdout
+    assert "single, run 2: 4 generated tokens in 4.000 s (1.000 tokens/s)" in result.stdout
+    assert "Granite: Tokyo" in result.stdout
+    assert "Cluster / single-node throughput: 2.000×" in result.stdout

@@ -74,8 +74,8 @@ measure() {
         return 1
     }
     elapsed=$(awk '/^[0-9]+[.]?[0-9]*$/ { time=$0 } END { if (time == "") exit 1; print time }' "$tmpdir/elapsed")
-    count=$(awk -v tokens="$measured_tokens" 'BEGIN { print tokens == "[]" ? 0 : split(tokens, parts, ",") }')
-    rate=$(awk -v count="$count" -v elapsed="$elapsed" 'BEGIN { print elapsed > 0 ? count/elapsed : 0 }')
+    count=$(awk -v tokens="$measured_tokens" 'BEGIN { print (tokens == "[]" ? 0 : split(tokens, parts, ",")) }')
+    rate=$(awk -v count="$count" -v elapsed="$elapsed" 'BEGIN { print (elapsed > 0 ? count/elapsed : 0) }')
     printf '%s\n' "$rate" >> "$tmpdir/$mode"
     printf '%s, run %s: %s generated tokens in %.3f s (%.3f tokens/s)\n' "$mode" "$run" "$count" "$elapsed" "$rate"
 }
